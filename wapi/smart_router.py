@@ -6729,7 +6729,23 @@ def proxy_chat():
         # is guaranteed valid), but never fail because of it: if it is
         # rate-limited / exhausted / erroring we fall through to normal
         # routing, and prepare_payload() re-injects the cached signature.
-        outcome, key, model = acquire_sticky_slot_wait(client_id, honor_block=_block_applies(requested_model), est_tokens=_est_tokens)
+        # DRAIN mode ("use first model until exhausted"): the pin must NOT keep a request on a lower-priority model once a
+        # higher-priority model has a usable slot again. Without this, one fallback to model 2 pinned the whole agent
+        # conversation (every request after the first tool call counts as a "continuation") to model 2 for up to 3 h.
+        _skip_pin = False
+        if _routing_is_drain() and (requested_model or "").lower() in _GENERIC_MODEL_ALIASES:
+            try:
+                _pin = conversation_sticky.get(client_id)
+                _best = get_best_combo(requested_model)
+                if _pin and _best and _bk(_best[0][3]["name"]) != _bk(_pin[1]):
+                    _skip_pin = True
+                    _trail(f"drain mode: pinned {_pin[1]} is not the first usable model -> back to {_best[0][3]['name']}")
+            except Exception as _e:
+                print(f"[STICKY DRAIN CHECK ERROR] {_e}")
+        if _skip_pin:
+            outcome, key, model = (None, None, None)
+        else:
+            outcome, key, model = acquire_sticky_slot_wait(client_id, honor_block=_block_applies(requested_model), est_tokens=_est_tokens)
         if outcome == "ok":
             actual_model = model["name"]
             print(f"[STICKY] {client_id} → preferring key=…{key[-6:]} model={actual_model}")
