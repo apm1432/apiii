@@ -124,11 +124,38 @@ BLOCKS_FILE = os.environ.get("MODEL_BLOCKS_FILE", os.path.join(os.path.dirname(o
 _GENERIC_MODEL_ALIASES = {"gemini-pro", "auto", "default", "round-robin", "gemini-working-model", "openrouter/auto", ""}
 BLOCK_NAMED_TOO = os.environ.get("BLOCK_NAMED_TOO", "0") == "1"
 
+# ─── Custom models ("lists") ─────────────────────────────────────────────────────────────────────────────────
+# A custom model is a model NAME of your own (e.g. "autolite") that holds a list of real models. A request that asks for
+# that name is served exactly like "auto" (round-robin over key x model, every parallel request gets its own slot, RPM / RPD /
+# TPM / cooldowns / manual blocks all respected) but ONLY over the models in its list. "auto" itself is untouched.
+# Each custom model has its OWN round-robin counter, so busy "auto" traffic does not disturb it (and vice versa).
+CUSTOM_POOLS: dict = {}     # key (lower-case name) -> {"name": display name, "models": [real model names]}
+POOL_RR: dict = {}          # key -> round-robin counter of that custom model
+POOL_STATE = {"updated": 0.0}
+
+
+def _pool_key(requested_model):
+    """Key of the custom model this request asks for, or None (auto / a real model name)."""
+    k = str(requested_model or "").strip().lower()
+    return k if k in CUSTOM_POOLS else None
+
+
+def _is_pool_request(requested_model) -> bool:
+    """True for auto / round-robin style requests AND for requests that name one of your custom models."""
+    k = str(requested_model or "").strip().lower()
+    return k in _GENERIC_MODEL_ALIASES or k in CUSTOM_POOLS
+
+
+def _pool_members(pk):
+    """Lower-case model keys that belong to custom model `pk`."""
+    p = CUSTOM_POOLS.get(pk)
+    return {_bk(n) for n in p["models"]} if p else set()
+
 
 def _block_applies(requested_model) -> bool:
     """True when manual model blocks must be honoured for this request: always for auto / round-robin
     (pool) requests; for a request that names a model only when BLOCK_NAMED_TOO=1."""
-    return BLOCK_NAMED_TOO or (str(requested_model or "").strip().lower() in _GENERIC_MODEL_ALIASES)
+    return BLOCK_NAMED_TOO or _is_pool_request(requested_model)
 _DUR_UNITS = {"s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
               "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
               "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
@@ -590,7 +617,7 @@ def _pin_hard_dead(key, model_name, model_dict, honor_block=True) -> bool:
     if not _rpd_available(key, model_name, model_dict["rpd"]): return True
     return False
 
-def acquire_sticky_slot_wait(client_id: str, honor_block=True, est_tokens: int = 0):
+def acquire_sticky_slot_wait(client_id: str, honor_block=True, est_tokens: int = 0, pool_key=None):
     """
     Resolve the pinned slot for this client, WAITING (not switching) while
     it's only RPM-limited, since RPM resets within ~60s and switching model
@@ -618,6 +645,8 @@ def acquire_sticky_slot_wait(client_id: str, honor_block=True, est_tokens: int =
             if not entry:
                 return (None, None, None)
             key, model_name, _ = entry
+            if pool_key and _bk(model_name) not in _pool_members(pool_key):
+                return (None, None, None)       # custom model: a pin on a model outside its list is not used (pin kept for other requests)
             model_dict = next((m for m in MODELS if m["name"] == model_name), None)
 
             if model_dict is None or _pin_hard_dead(key, model_name, model_dict, honor_block):
@@ -2046,6 +2075,117 @@ def _last_set(models):
     _last_persist()
 
 
+# ─── Custom models: save / load / API ────────────────────────────────────────────────────────────────────────
+# Saved in MongoDB (collection wapi_model_pools, one document) + a JSON file, so they survive restarts / redeploys.
+POOL_COLLECTION = os.environ.get("MODEL_POOLS_COLLECTION", "wapi_model_pools")
+POOL_FILE = os.environ.get("MODEL_POOLS_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_pools.json"))
+_POOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,59}$")
+_pool_io_lock = threading.Lock()
+
+
+def _pool_snapshot():
+    with state_lock:
+        return {"pools": {k: {"name": p["name"], "models": list(p["models"])} for k, p in CUSTOM_POOLS.items()},
+                "updated": POOL_STATE["updated"]}
+
+
+def _pool_save_file():
+    try:
+        snap = _pool_snapshot()
+        tmp = POOL_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snap, f)
+        os.replace(tmp, POOL_FILE)
+    except Exception as e:
+        print(f"[MODEL POOLS] file save failed: {e}")
+
+
+def _pool_coll():
+    c = _blocks_coll()          # same MongoDB database as the blocks
+    return None if c is None else c.database[POOL_COLLECTION]
+
+
+def _pool_persist():
+    """Background write of all custom models (tiny). Never blocks or breaks a request."""
+    def _run():
+        with _pool_io_lock:
+            _pool_save_file()
+            try:
+                coll = _pool_coll()
+                if coll is None:
+                    return
+                doc = _pool_snapshot()
+                doc["_id"] = "pools"
+                coll.replace_one({"_id": "pools"}, doc, upsert=True)
+            except Exception as e:
+                print(f"[MODEL POOLS] MongoDB save failed (still kept in memory + file): {e}")
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _pool_merge(row):
+    """Take a stored set of custom models when it is newer than what is in memory."""
+    try:
+        upd = float(row.get("updated") or 0)
+        with state_lock:
+            if upd < POOL_STATE["updated"] or (upd == POOL_STATE["updated"] and upd > 0):
+                return False
+            new = {}
+            for k, p in (row.get("pools") or {}).items():
+                nm = str((p or {}).get("name") or k).strip()
+                if not _POOL_NAME_RE.match(nm) or nm.lower() in _GENERIC_MODEL_ALIASES:
+                    continue
+                mods, seen = [], set()
+                for n in (p or {}).get("models") or []:
+                    c = _cfg_clean_name(n)
+                    if c and _bk(c) not in seen:
+                        seen.add(_bk(c))
+                        mods.append(c)
+                new[nm.lower()] = {"name": nm, "models": mods}
+            CUSTOM_POOLS.clear()
+            CUSTOM_POOLS.update(new)
+            POOL_STATE["updated"] = upd
+        return True
+    except Exception:
+        return False
+
+
+def _pool_load():
+    """Startup: file first (fast, local), then MongoDB in the background (retries until it answers)."""
+    try:
+        with open(POOL_FILE, encoding="utf-8") as f:
+            _pool_merge(json.load(f))
+    except (OSError, ValueError):
+        pass
+    if not os.environ.get("MONGO_URI"):
+        return
+    def _bg():
+        for _ in range(20):
+            try:
+                row = _pool_coll().find_one({"_id": "pools"})
+                if row:
+                    _pool_merge(row)
+                print(f"[MODEL POOLS] loaded: {[p['name'] for p in CUSTOM_POOLS.values()] or 'none'}")
+                return
+            except Exception as e:
+                print(f"[MODEL POOLS] MongoDB load failed, retrying in 30s: {e}")
+                time.sleep(30)
+    threading.Thread(target=_bg, daemon=True).start()
+
+
+def _pool_view():
+    with state_lock:
+        by = {_bk(m["name"]): m["name"] for m in get_active_models()}
+        out = []
+        for p in CUSTOM_POOLS.values():
+            live = [by[_bk(n)] for n in p["models"] if _bk(n) in by]
+            out.append({"name": p["name"], "models": list(p["models"]),
+                        "missing": [n for n in p["models"] if _bk(n) not in by],
+                        "blocked": [n for n in live if _is_model_blocked(n)],
+                        "usable": [n for n in live if not _is_model_blocked(n)]})
+    out.sort(key=lambda x: x["name"].lower())
+    return {"pools": out}
+
+
 # ─── Routing mode (dashboard toggle: "Default" / "Use first model until exhausted") ──────────────────────
 # default : keys rotate one by one on the first model; after every key was used once the NEXT model starts (all keys
 #           one by one again), ... after the last model it starts again with the first model.
@@ -2325,11 +2465,17 @@ def _list_combos_in_order(requested_model: str, hd_priority: bool = False, hd_af
     active_models = get_active_models()
 
     GENERIC_ALIASES = _GENERIC_MODEL_ALIASES
-    is_pool_mode = requested_model.lower() in GENERIC_ALIASES
+    is_pool_mode = requested_model.lower() in GENERIC_ALIASES or requested_model.strip().lower() in CUSTOM_POOLS
     if MODEL_BLOCKS and _block_applies(requested_model):
         # manually blocked models are not even listed (all keys) - for auto / round-robin requests only.
         # A request that names a model keeps using exactly that model, blocked or not.
         active_models = [m for m in active_models if not _is_model_blocked(m["name"])]
+
+    _pk = _pool_key(requested_model)
+    if _pk:
+        # custom model: ONLY the models of its list (an empty / fully blocked list gives no combos -> clear error, never a leak to other models)
+        _mem = _pool_members(_pk)
+        active_models = [m for m in active_models if _bk(m["name"]) in _mem]
 
     combos = []
 
@@ -2360,11 +2506,15 @@ def _list_combos_in_order(requested_model: str, hd_priority: bool = False, hd_af
         # a lite model is used only when no non-lite (key, model) is
         # usable for this request (RPM full / cooldown / daily-exhausted /
         # already failed in this request).
-        _drain = _routing_is_drain()
+        _drain = _routing_is_drain() and not _pk      # a custom model always round-robins over its list
+        _rr_base = POOL_RR.get(_pk, 0) if _pk else current_combo_idx
         # drain mode keeps the dashboard order (sorted() is stable, constant key = no re-ordering)
         _sort_key = (lambda m: 0) if (_drain or hd_priority) else _model_sort_key
         _lk = _last_keys()
-        if _lk is None:
+        if _pk:
+            # custom model: ONE tier, every model of the list is equal (no "lite last" / "last order" inside a list)
+            tiers = [sorted(active_models, key=_sort_key)]
+        elif _lk is None:
             # default: all "lite" models are one last tier
             non_lite = sorted([m for m in active_models if not _is_lite(m["name"])], key=_sort_key)
             lite = sorted([m for m in active_models if _is_lite(m["name"])], key=_sort_key)
@@ -2388,7 +2538,7 @@ def _list_combos_in_order(requested_model: str, hd_priority: bool = False, hd_af
                         flat = flat[_ix + 1:] + flat[:_ix + 1]
             for m_i, m in enumerate(flat):
                 for i in range(K):
-                    k_i = (current_combo_idx + i) % K
+                    k_i = (_rr_base + i) % K
                     combos.append((k_i, m_i, API_KEYS[k_i], m))
             return combos
         for tier in tiers:
@@ -2400,12 +2550,12 @@ def _list_combos_in_order(requested_model: str, hd_priority: bool = False, hd_af
                 # first usable one, so model 2 is reached only when no key of model 1 is usable.
                 for m_i in range(M):
                     for i in range(K):
-                        k_i = (current_combo_idx + i) % K
+                        k_i = (_rr_base + i) % K
                         combos.append((k_i, m_i, API_KEYS[k_i], tier[m_i]))
                 continue
             total = K * M
             for i in range(total):
-                idx = (current_combo_idx + i) % total
+                idx = (_rr_base + i) % total
                 m_i = idx // K
                 k_i = idx % K
                 combos.append((k_i, m_i, API_KEYS[k_i], tier[m_i]))
@@ -2483,6 +2633,10 @@ def acquire_next_slot(requested_model: str, exclude: set, est_tokens: int = 0,
             _tpm_record(key, model["name"], est_tokens)
             
             global current_combo_idx
+            _pk2 = _pool_key(requested_model)
+            if _pk2:
+                POOL_RR[_pk2] = POOL_RR.get(_pk2, 0) + 1      # custom model: its own counter
+                return (k_i, m_i, key, model)
             # Advance by 1 across the total pool of K*M combinations
             # If we are in specific model mode, we still just advance by 1
             # so it moves to the next key.
@@ -3264,7 +3418,7 @@ def strict_password_and_log():
         return
     if request.path in ['/ping', '/healthz', '/logs', '/dashboard_data', '/status', '/test_keys', '/release_daily', '/router/release_daily',
                         '/model_block', '/router/model_block', '/model_config', '/router/model_config', '/model_available', '/router/model_available', '/model_test', '/router/model_test',
-                        '/model_last', '/router/model_last', '/routing_mode', '/router/routing_mode', '/request_cancel', '/router/request_cancel',
+                        '/model_last', '/router/model_last', '/model_pool', '/router/model_pool', '/routing_mode', '/router/routing_mode', '/request_cancel', '/router/request_cancel',
                         '/test_penalized', '/router/test_penalized']:
         return
     if request.path == WEBAPI_PREFIX or request.path.startswith(WEBAPI_PREFIX + '/'):
@@ -3465,6 +3619,7 @@ def api_dashboard_data():
         "model_key_info": model_key_info,
         "model_blocks": _model_blocks_view(),
         "last_models": _last_view(),
+        "model_pools": _pool_view(),
         "routing_mode": _routing_view(),
         "usage": _usage_view(),
         "tpm_usage": tpm_usage,
@@ -3703,6 +3858,92 @@ def model_last_api():
     _last_set(new)
     print(f"[LAST MODELS] last order now: {new}")
     return jsonify(_last_view())
+
+
+@app.route('/model_pool', methods=['GET', 'POST', 'DELETE', 'OPTIONS'])
+@app.route('/router/model_pool', methods=['GET', 'POST', 'DELETE', 'OPTIONS'])
+def model_pool_api():
+    """Custom models: a model name of your own that round-robins only over the models of its list. Saved.
+      GET                                                      -> {"pools": [{"name","models","usable","blocked","missing"}]}
+      POST {"name": "autolite", "models": ["a","b"]}           create or replace (clients then send model="autolite")
+      POST {"action": "add",    "name": "autolite", "model": "x"}      add one model to the list
+      POST {"action": "remove", "name": "autolite", "model": "x"}      take one model out
+      POST {"action": "delete", "name": "autolite"}  or  DELETE ?name=autolite
+    Auth: Authorization: Bearer <PASSWORD> (or the dashboard's browser login)."""
+    if request.method == 'OPTIONS':
+        return Response(status=200)
+    if not _admin_ok():
+        return Response("Unauthorized", 401, {"WWW-Authenticate": 'Basic realm="Admin (password field = your API PASSWORD)"'})
+    if request.method == 'GET':
+        return jsonify(_pool_view())
+    body = request.get_json(silent=True) or {}
+    action = str(body.get("action") or ("delete" if request.method == 'DELETE' else "set")).lower()
+    name = str(body.get("name") or request.args.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "name is required"}), 400
+    pk = name.lower()
+
+    if action == "delete":
+        with state_lock:
+            had = CUSTOM_POOLS.pop(pk, None)
+            POOL_RR.pop(pk, None)
+            POOL_STATE["updated"] = time.time()
+        _pool_persist()
+        print(f"[MODEL POOLS] deleted '{name}'")
+        return jsonify({"deleted": bool(had), **_pool_view()})
+
+    real = {}
+    with state_lock:
+        real = {_bk(m["name"]): m["name"] for m in MODELS}
+
+    def _clean(lst):
+        out, seen = [], set()
+        for n in lst:
+            c = _cfg_clean_name(n)
+            if not c:
+                return None, f"invalid model name: {n!r}"
+            if _bk(c) not in real:
+                return None, f"unknown model: {c} (add it in the Models card first)"
+            if _bk(c) not in seen:
+                seen.add(_bk(c))
+                out.append(real[_bk(c)])
+        return out, None
+
+    with state_lock:
+        cur = list(CUSTOM_POOLS[pk]["models"]) if pk in CUSTOM_POOLS else []
+        exists = pk in CUSTOM_POOLS
+    if action == "set":
+        lst = body.get("models")
+        if not isinstance(lst, list):
+            return jsonify({"error": "\"models\" must be a list of model names"}), 400
+        if len(lst) > 200:
+            return jsonify({"error": "too many models"}), 400
+        new, err = _clean(lst)
+        if new is None:
+            return jsonify({"error": err}), 400
+    elif action in ("add", "remove"):
+        if not exists:
+            return jsonify({"error": f"custom model '{name}' does not exist"}), 404
+        one, err = _clean([body.get("model") or request.args.get("model")])
+        if one is None:
+            return jsonify({"error": err}), 400
+        cur = [n for n in cur if _bk(n) != _bk(one[0])]
+        new = cur + one if action == "add" else cur
+    else:
+        return jsonify({"error": f"unknown action '{action}' (set | add | remove | delete)"}), 400
+
+    if not exists:
+        if not _POOL_NAME_RE.match(name):
+            return jsonify({"error": "name: letters, digits, . _ - only (max 60), must start with a letter or digit"}), 400
+        if pk in _GENERIC_MODEL_ALIASES or pk in real:
+            return jsonify({"error": f"'{name}' is already a model / reserved name - choose another name"}), 400
+    with state_lock:
+        old = CUSTOM_POOLS.get(pk)
+        CUSTOM_POOLS[pk] = {"name": old["name"] if old else name, "models": new}
+        POOL_STATE["updated"] = time.time()
+    _pool_persist()
+    print(f"[MODEL POOLS] '{name}' now: {new}")
+    return jsonify(_pool_view())
 
 
 @app.route('/routing_mode', methods=['GET', 'POST', 'DELETE', 'OPTIONS'])
@@ -4528,6 +4769,18 @@ details.cardx .cbody{padding:12px 15px}
 <button class="btn-s" onclick="closeLast()" style="padding:8px 16px;">Cancel</button>
 <button class="btn" onclick="lastSave()" style="background:#b45309;">💾 Save</button>
 </div></div></div>
+<div id="pool-modal" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.8);z-index:10000;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;">
+<div style="width:100%;max-width:480px;max-height:90vh;overflow-y:auto;background:#1a1a2e;border-radius:12px;border:1px solid #0e7490;padding:22px;">
+<h2 id="pl-title" style="margin:0 0 4px;color:#67e8f9;">🧩 Custom model</h2>
+<div style="color:#9ca3af;font-size:.82em;margin-bottom:10px;">Give it a name (e.g. autolite) and tick its models. A client that sends this name as the model is served round-robin ONLY by the ticked models (all keys, every parallel request gets its own slot). Auto is not changed. Saved - stays after a restart.</div>
+<input id="pl-name" placeholder="name, e.g. autolite" style="width:100%;box-sizing:border-box;padding:9px;border-radius:6px;border:1px solid #4b5563;background:#111827;color:#fff;margin-bottom:8px;">
+<div id="pl-list" style="max-height:300px;overflow:auto;background:#111827;border:1px solid #374151;border-radius:6px;padding:6px 8px;margin-bottom:8px;"></div>
+<div id="pl-err" style="color:#f87171;font-size:.85em;min-height:1.2em;margin-bottom:8px;"></div>
+<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+<button class="btn-s" id="pl-del" onclick="poolDelete()" style="padding:8px 12px;display:none;background:#7f1d1d;border-color:#f87171;color:#fee2e2;">🗑 Delete</button>
+<button class="btn-s" onclick="poolClose()" style="padding:8px 16px;">Cancel</button>
+<button class="btn" onclick="poolSave()" style="background:#0e7490;">💾 Save</button>
+</div></div></div>
 <div id="model-modal" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.8);z-index:10000;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;">
 <div style="width:100%;max-width:460px;background:#1a1a2e;border-radius:12px;border:1px solid #4c1d95;padding:22px;">
 <h2 style="margin:0 0 12px;color:#c4b5fd;" id="mdl-title">➕ Add model</h2>
@@ -5027,6 +5280,48 @@ function lastRender(){
   document.getElementById('lm-add-sel').innerHTML=free.length?free.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join(''):'<option value="">(every model is already in the list)</option>';
   document.getElementById('lm-add-btn').disabled=!free.length;
 }
+// ===== Custom models (lists): a model name that round-robins only over its own models (saved) =====
+let poolEdit=null;
+async function poolCall(payload,errId){
+  const opts={method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)};
+  const errEl=errId?document.getElementById(errId):null;
+  try{
+    let r=await fetch('/router/model_pool',opts);
+    if(r.status===404){r=await fetch('model_pool',opts);}
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){const m=d.error||('HTTP '+r.status);if(errEl)errEl.textContent=m;else alert(m);return null;}
+    lastSig='';await fetchData(true);
+    return d;
+  }catch(e){const m='Failed: '+e.message;if(errEl)errEl.textContent=m;else alert(m);return null;}
+}
+function poolOpen(name){
+  poolEdit=name||null;
+  const p=(window._pools||[]).find(x=>x.name===name);
+  document.getElementById('pl-title').textContent=p?('🧩 Edit custom model: '+p.name):'🧩 New custom model';
+  const nm=document.getElementById('pl-name');nm.value=p?p.name:'';nm.disabled=!!p;
+  document.getElementById('pl-del').style.display=p?'':'none';
+  document.getElementById('pl-err').textContent='';
+  const sel=new Set(((p&&p.models)||[]).map(n=>n.toLowerCase()));
+  const all=window._mtNames||[];
+  document.getElementById('pl-list').innerHTML=all.map(n=>'<label style="display:flex;gap:6px;align-items:center;padding:3px 0;color:#e5e7eb;cursor:pointer;"><input type="checkbox" class="pl-m" value="'+esc(n)+'" '+(sel.has(n.toLowerCase())?'checked':'')+'> '+esc(n)+'</label>').join('')||'<span style="color:#6b7280">No models.</span>';
+  document.getElementById('pool-modal').style.display='flex';
+}
+function poolClose(){document.getElementById('pool-modal').style.display='none';}
+async function poolSave(){
+  const name=document.getElementById('pl-name').value.trim();
+  const models=Array.from(document.querySelectorAll('.pl-m:checked')).map(x=>x.value);
+  if(!name){document.getElementById('pl-err').textContent='Give the custom model a name';return;}
+  if(!models.length){document.getElementById('pl-err').textContent='Tick at least one model';return;}
+  const d=await poolCall({name:name,models:models},'pl-err');
+  if(d)poolClose();
+}
+async function poolDelete(){
+  if(!poolEdit)return;
+  if(!confirm('Delete custom model '+poolEdit+'? Clients that use this name will get an error.'))return;
+  const d=await poolCall({action:'delete',name:poolEdit},'pl-err');
+  if(d)poolClose();
+}
+function poolCopy(n){try{navigator.clipboard.writeText(n);}catch(e){}}
 function ctxBadge(l){
   if(!l||!l.ctx)return '';
   const big=l.ctx>=100000?'#f87171':(l.ctx>=50000?'#fbbf24':'#7dd3fc');
@@ -5185,7 +5480,7 @@ async function modelBlockCall(payload){
 let mdlEditing=false,mdlSavedFlag=false,mdlInEnv=false;
 let availModels=[],usageOpen={};
 // the three big cards: Active Keys + Requests per day start collapsed, Models open. Kept while the page refreshes itself.
-let cardOpen={keys:false,models:false,usage:false};   // all cards start closed after a page refresh; the state you set while the page is open is kept
+let cardOpen={keys:false,models:false,pools:false,usage:false};   // all cards start closed after a page refresh; the state you set while the page is open is kept
 function cardToggle(k,open){cardOpen[k]=!!open;}
 async function loadAvailable(force){
   const sel=document.getElementById('mdl-pick'),note=document.getElementById('mdl-pick-note');
@@ -5541,6 +5836,7 @@ function updateUI(data){
   const m=data.metrics;
   window._mtNames=(data.models||[]).map(x=>x.name);
   window._lastInfo=data.last_models||{custom:false,order:[],effective:[]};
+  window._pools=((data.model_pools||{}).pools)||[];
   const rmMode=(data.routing_mode||{}).mode||'default';
   const wsOn=!!(data.routing_mode||{}).wait_soonest;
   const cxc=(data.routing_mode||{}).compress||{};
@@ -5749,6 +6045,23 @@ function updateUI(data){
         </div>
         <div class="sub flex-col" style="margin-top:10px;">Blocked models (all keys, for auto / round-robin only - a request that names the model still gets it):<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;">${blkHtml}</div></div>
         <div class="sub" style="margin-top:8px;color:#6b7280;">Order: normal models first (as configured), then the ⬇ last models in their last order. 🧪 Test opens a window where you can test the model on one free key, on all keys, or on keys you select · ✏️ limits · ⬇ Last / ⬆ Normal · ⛔ Block / ✅ Unblock · 🔓 Release = free daily-locked keys.</div>
+      </div>
+    </details>
+    <details class="cardx" ${cardOpen.pools?'open':''} ontoggle="cardToggle('pools',this.open)">
+      <summary>${chev}<span>🧩 Custom models (lists)</span><b style="color:#67e8f9;font-size:1.25em;">${(window._pools||[]).length}</b>
+        <span class="sum-info">own model names that round-robin only over their list · auto is unchanged</span></summary>
+      <div class="cbody">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+          <button class="btn-s" style="background:#0e7490;border-color:#67e8f9;color:#fff;font-weight:bold;" onclick="poolOpen('')">➕ New custom model</button>
+        </div>
+        ${(window._pools||[]).map(p=>`<div style="background:#111827;border:1px solid #155e75;border-radius:6px;padding:8px 10px;margin-bottom:6px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><b style="font-family:monospace;color:#67e8f9;font-size:1.05em;">${esc(p.name)}</b>
+            <span class="sub">${p.usable.length}/${p.models.length} usable${p.blocked.length?' · ⛔ '+p.blocked.length+' blocked':''}${p.missing.length?' · ⚠ '+p.missing.length+' missing':''}</span>
+            <span style="flex:1"></span>
+            <button class="btn-s" data-n="${esc(p.name)}" onclick="poolCopy(this.dataset.n)" title="copy the model name">📋 Copy name</button>
+            <button class="btn-s" data-n="${esc(p.name)}" onclick="poolOpen(this.dataset.n)">✏️ Edit</button></div>
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">${p.models.map(n=>'<span class="tag" style="'+(p.blocked.includes(n)?'color:#f87171;border-color:#7f1d1d;':(p.missing.includes(n)?'color:#fbbf24;border-color:#78350f;':''))+'">'+esc(n)+'</span>').join('')}</div></div>`).join('')||'<div class="sub" style="color:#6b7280;">No custom model yet. Press ➕ New custom model, e.g. name <b>autolite</b> with all your lite models ticked; then use <b>autolite</b> as the model name in your client.</div>'}
+        <div class="sub" style="margin-top:8px;color:#6b7280;">A request for a custom model uses only its ticked models (blocked ones are skipped). If none of them is usable the client gets an error - it never spills over to other models. Each custom model has its own round-robin, so 5 users at the same time get 5 different slots inside the list.</div>
       </div>
     </details>
     <details class="cardx" ${cardOpen.usage?'open':''} ontoggle="cardToggle('usage',this.open)">
@@ -6745,7 +7058,7 @@ def proxy_chat():
         if _skip_pin:
             outcome, key, model = (None, None, None)
         else:
-            outcome, key, model = acquire_sticky_slot_wait(client_id, honor_block=_block_applies(requested_model), est_tokens=_est_tokens)
+            outcome, key, model = acquire_sticky_slot_wait(client_id, honor_block=_block_applies(requested_model), est_tokens=_est_tokens, pool_key=_pool_key(requested_model))
         if outcome == "ok":
             actual_model = model["name"]
             print(f"[STICKY] {client_id} → preferring key=…{key[-6:]} model={actual_model}")
@@ -6754,7 +7067,7 @@ def proxy_chat():
             data["model"] = actual_model
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
             url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-            _rt = _read_timeout(actual_model, (requested_model or "").lower() in _GENERIC_MODEL_ALIASES)
+            _rt = _read_timeout(actual_model, _is_pool_request(requested_model))
             try:
                 resp = _post_cancellable(url, json=prepare_payload(data, actual_model), headers=headers, stream=True, timeout=(GEMINI_CONNECT_TIMEOUT, _rt))
                 resp = _heal_signature(resp, url, headers, data, actual_model, _rt)
@@ -6782,7 +7095,7 @@ def proxy_chat():
                         else:
                             _handle_429(key, actual_model, err, raw=resp.text, status=resp.status_code)
                 elif resp.status_code in (500, 502, 503, 504, 408):
-                    if HD_RR_ENABLED and (requested_model or "").lower() in _GENERIC_MODEL_ALIASES \
+                    if HD_RR_ENABLED and _is_pool_request(requested_model) \
                             and _is_high_demand_503(resp.status_code, getattr(resp, "text", "")):
                         with state_lock:
                             _apply_rpm_cooldown(key, actual_model, seconds=_hd503_secs())
@@ -6820,7 +7133,7 @@ def proxy_chat():
     deadline = (time.monotonic() + REQUEST_MAX_SECS) if REQUEST_MAX_SECS > 0 else None
     exit_reason = "all_daily"
     _wait_note_ts = 0.0
-    _is_pool_req = (requested_model or "").lower() in _GENERIC_MODEL_ALIASES
+    _is_pool_req = _is_pool_request(requested_model)
     _wait_cfg_on, _wait_max = _wait_cfg()  # dashboard switch "wait for soonest free key" (default OFF) + its limit (default 40 s)
     _wait_on = _wait_cfg_on
     soonest = 0.0
@@ -6887,6 +7200,10 @@ def proxy_chat():
                 n_cooling = 0
                 n_tried_alive = 0
                 cand_models = get_active_models()
+                _cpk = _pool_key(requested_model)
+                if _cpk:
+                    _cmem = _pool_members(_cpk)
+                    cand_models = [m for m in cand_models if _bk(m["name"]) in _cmem]
                 if not _is_pool_req:      # a specific model was requested: only that one is ever picked
                     cand_models = [m for m in cand_models if m["name"] == requested_model] or \
                                   [{"name": requested_model, "rpm": 15 if "flash" in requested_model.lower() else 2,
@@ -7469,7 +7786,7 @@ def ollama_tags():
     if hasattr(g, "log_entry"):
         g.log_entry["route"] = "Ollama-style probe answered by router (model list)"
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    names = ["auto"] + [m["name"] for m in get_active_models()]
+    names = ["auto"] + [p["name"] for p in list(CUSTOM_POOLS.values())] + [m["name"] for m in get_active_models()]
     return jsonify({"models": [{
         "name": n, "model": n, "modified_at": now, "size": 0, "digest": "",
         "details": {"parent_model": "", "format": "api", "family": "gemini", "families": ["gemini"],
@@ -7480,13 +7797,14 @@ def ollama_tags():
 def proxy_models():
     if request.method == 'OPTIONS':
         return Response(status=200)
+    now = int(time.time())
+    _pools = [{"id": p["name"], "object": "model", "created": now, "owned_by": "custom"} for p in list(CUSTOM_POOLS.values())]
     with dynamic_models_lock:
         if OPENAI_MODELS_LIST:
-            return jsonify({"object": "list", "data": _with_ctx(OPENAI_MODELS_LIST)})
-    now = int(time.time())
+            return jsonify({"object": "list", "data": _with_ctx(list(OPENAI_MODELS_LIST) + _pools)})
     data = [{"id": m["name"], "object": "model", "created": now, "owned_by": "google"}
             for m in get_active_models()]
-    return jsonify({"object": "list", "data": _with_ctx(data)})
+    return jsonify({"object": "list", "data": _with_ctx(data + _pools)})
 
 # ─── Add key/model dynamically ────────────────────────────────────────────────
 @app.route('/add', methods=['POST'])
@@ -8447,6 +8765,7 @@ threading.Thread(target=_janitor_loop, daemon=True, name="wapi-janitor").start()
 _blocks_load()
 _cfg_load()
 _last_load()
+_pool_load()
 _routing_load()
 _usage_load()
 
