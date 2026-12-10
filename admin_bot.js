@@ -12,8 +12,11 @@ const AuthRequest = require('./models/AuthRequest');
 const { setActiveSession } = require('./middleware/auth');
 const { notifyUser } = require('./utils/userEvents');
 const { createPollingLock } = require('./utils/pollingLock');
+const { createGithubPushFlow } = require('./utils/githubPushBot');
 
 let bot = null;
+// "🐙 GitHub Push" menu: token -> repo -> ZIP -> preview -> confirm -> one commit (utils/githubPushBot.js)
+const ghFlow = createGithubPushFlow({ getBot: () => bot });
 let botUsername = (process.env.TELEGRAM_BOT_USERNAME || '').replace(/^@/, '').trim() || null;
 let tokens = [];
 let pollingLock = null;
@@ -133,6 +136,9 @@ async function startAdminBot() {
             return;
         }
 
+        // GitHub Push flow: token / repo name / commit message / ZIP document
+        if (await ghFlow.handleMessage(msg)) return;
+
         // Handle Awaiting State (e.g. asking for months)
         if (adminState[chatId]) {
             const state = adminState[chatId];
@@ -203,7 +209,11 @@ async function startAdminBot() {
         bot.answerCallbackQuery(query.id);
 
         try {
-            if (data === 'main_menu') {
+            if (data.startsWith('gh_')) {
+                delete adminState[chatId];
+                await ghFlow.handleCallback(query);
+            }
+            else if (data === 'main_menu') {
                 sendMainMenu(chatId, query.message.message_id);
             }
             else if (data.startsWith('list_users_')) {
@@ -313,6 +323,7 @@ function sendMainMenu(chatId, messageId = null) {
             inline_keyboard: [
                 [{ text: "👥 All Users List", callback_data: "list_users_1" }],
                 [{ text: "🔄 Cloud Resync (Mirroring)", callback_data: "resync_bots" }],
+                [ghFlow.menuButton],
                 [{ text: "📊 System Stats", callback_data: "stats" }]
             ]
         }
