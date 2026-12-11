@@ -347,9 +347,55 @@ async function pushPlan({ token, repo, branch, head, plan, message, onProgress }
     return { commitSha: commit.data.sha, url: `https://github.com/${repo}/commit/${commit.data.sha}`, files: total };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Restore ("undo last N commits")
+// ---------------------------------------------------------------------------------------------
+// Newest first. -> [{ sha, message (first line), date, author, tree }]
+async function listCommits(token, fullName, branch, count = 6) {
+    const res = await request(token, 'GET', `/repos/${encPath(fullName)}/commits?sha=${encodeURIComponent(branch)}&per_page=${count}`);
+    return (Array.isArray(res.data) ? res.data : []).map(c => ({
+        sha: c.sha,
+        message: String((c.commit && c.commit.message) || '').split('\n')[0],
+        date: (c.commit && c.commit.author && c.commit.author.date) || null,
+        author: (c.author && c.author.login) || (c.commit && c.commit.author && c.commit.author.name) || '?',
+        tree: c.commit && c.commit.tree && c.commit.tree.sha
+    }));
+}
+
+// What would change if the repo went from `current` to `target` (both from getRemoteTree)
+function diffTrees(current, target) {
+    const reverted = [];          // exists in both, content (or mode) differs -> goes back to the older version
+    const restored = [];          // only in target -> was deleted later, comes back
+    const removed = [];           // only in current -> was added later, disappears
+    let same = 0;
+    for (const [p, t] of target.files) {
+        const c = current.files.get(p);
+        if (!c) restored.push(p);
+        else if (c.sha !== t.sha || c.mode !== t.mode) reverted.push(p);
+        else same++;
+    }
+    for (const p of current.files.keys()) if (!target.files.has(p)) removed.push(p);
+    return { reverted, restored, removed, same };
+}
+
+// Makes ONE new commit on top of the branch whose tree is exactly `treeSha` (an older state).
+// History is kept and nothing is force-pushed, so a restore can itself be undone.
+async function restoreToTree({ token, repo, branch, head, treeSha, message }) {
+    const base = `/repos/${encPath(repo)}/git`;
+    const commit = await request(token, 'POST', `${base}/commits`, { message, tree: treeSha, parents: [head.commitSha] });
+    try {
+        await request(token, 'PATCH', `${base}/refs/heads/${encPath(branch)}`, { sha: commit.data.sha, force: false });
+    } catch (e) {
+        if (e.status === 422) throw new Error('The branch changed on GitHub meanwhile (someone pushed). Nothing was changed - open the history again.');
+        throw e;
+    }
+    return { commitSha: commit.data.sha, url: `https://github.com/${repo}/commit/${commit.data.sha}` };
+}
+
 module.exports = {
     MAX_PUSH_FILES,
     getUser, listRepos, getRepo, getHead, getRemoteTree,
     parseZip, buildPlan, pushPlan,
+    listCommits, diffTrees, restoreToTree,
     gitBlobSha
 };

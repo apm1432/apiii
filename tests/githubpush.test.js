@@ -5,6 +5,8 @@ const crypto = require('crypto');
 const AdmZip = require('adm-zip');
 
 const TOKEN = 'ghp_' + 'a'.repeat(36);
+const TOKEN2 = 'ghp_' + 'b'.repeat(36);
+let lastReposAuth = null;
 
 // ------------------------------------------------------------------ mock GitHub
 const gitSha = buf => crypto.createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
@@ -29,11 +31,14 @@ const server = http.createServer((req, res) => {
         const send = (status, obj, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(obj)); };
         const url = new URL(req.url, 'http://x');
         if (url.pathname.startsWith('/zip/')) { res.writeHead(200); return res.end(server.zipBuf); }
-        if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: 'Bad credentials' });
+        if (req.headers.authorization !== `Bearer ${TOKEN}` && req.headers.authorization !== `Bearer ${TOKEN2}`) return send(401, { message: 'Bad credentials' });
+        const second = req.headers.authorization === `Bearer ${TOKEN2}`;
         const data = body ? JSON.parse(body) : null;
         const p = url.pathname;
         let m;
-        if (p === '/user') return send(200, { login: 'tester' }, { 'x-oauth-scopes': 'repo' });
+        if (p === '/user') return send(200, { login: second ? 'second' : 'tester' }, { 'x-oauth-scopes': 'repo' });
+        if (p === '/user/repos' && second) { lastReposAuth = 'second'; return send(200, [{ full_name: 'second/blog', private: false, default_branch: 'main', permissions: { push: true } }]); }
+        if (p === '/user/repos') lastReposAuth = 'tester';
         if (p === '/user/repos') return send(200, [
             { full_name: 'me/site', private: true, default_branch: 'main', permissions: { push: true } },
             { full_name: 'me/readonly', private: false, default_branch: 'main', permissions: { push: false } },
@@ -41,6 +46,15 @@ const server = http.createServer((req, res) => {
         ]);
         if (p === '/repos/me/site') return send(200, { full_name: 'me/site', default_branch: 'main', permissions: { push: true } });
         if (p === '/repos/me/site/git/ref/heads/main') return send(200, { object: { sha: repo.head } });
+        if (p === '/repos/me/site/commits' && req.method === 'GET') {
+            const n = parseInt(url.searchParams.get('per_page') || '30', 10);
+            const out = [];
+            for (let sha = repo.head; sha && out.length < n; sha = repo.commits.get(sha).parents[0]) {
+                const c = repo.commits.get(sha);
+                out.push({ sha, commit: { message: c.message + '\n\nbody', author: { name: 'x', date: new Date().toISOString() }, tree: { sha: c.tree } }, author: { login: 'tester' } });
+            }
+            return send(200, out);
+        }
         if ((m = p.match(/^\/repos\/me\/site\/git\/commits\/(\w+)$/)) && req.method === 'GET') return send(200, { sha: m[1], tree: { sha: repo.commits.get(m[1]).tree } });
         if ((m = p.match(/^\/repos\/me\/site\/git\/trees\/(\w+)$/)) && req.method === 'GET') {
             const files = repo.trees.get(m[1]);
@@ -206,10 +220,14 @@ const zipOf = (files, wrapper) => {
         sendDocument: async (chat, buf, o, f) => { log.push({ kind: 'doc', text: buf.toString(), name: f.filename }); return {}; },
         getFileLink: async () => `${process.env.GITHUB_API_URL}/zip/f.zip`
     };
-    let saved = null;
+    let rows = [];
     const flow = createGithubPushFlow({
         getBot: () => bot,
-        store: { load: async () => saved, save: async (token, login) => { saved = { token, login }; }, clear: async () => { saved = null; } }
+        store: {
+            list: async () => rows.map(r => ({ ...r })),
+            upsert: async (login, token) => { rows = rows.filter(r => r.login !== login); rows.push({ login, token }); },
+            remove: async login => { rows = rows.filter(r => r.login !== login); }
+        }
     });
     const last = () => log[log.length - 1];
     const press = async data => flow.handleCallback({ message: { chat: { id: 1 }, message_id: 7 }, data });
@@ -223,8 +241,8 @@ const zipOf = (files, wrapper) => {
     log.length = 0;
     assert.strictEqual(await flow.handleMessage({ chat: { id: 1 }, message_id: 56, text: TOKEN }), true);
     assert.ok(log.some(l => l.kind === 'delete' && l.id === 56), 'the message holding the token is deleted');
-    assert.ok(/Token saved for <b>@tester/.test(last().text));
-    assert.strictEqual(saved.token, TOKEN);
+    assert.ok(/Account added: <b>@tester/.test(last().text));
+    assert.strictEqual(rows[0].token, TOKEN);
 
     await press('gh_repos_0');
     assert.ok(kbHas(last().kb, 'gh_repo_0'));
@@ -237,7 +255,7 @@ const zipOf = (files, wrapper) => {
     server.zipBuf = zPush.toBuffer();
     await flow.handleMessage({ chat: { id: 1 }, message_id: 60, document: { file_id: 'F1', file_name: 'repo-main.zip', file_size: server.zipBuf.length } });
     let pv = last().text;
-    assert.ok(/Wrapper folder <code>repo-main\/<\/code> → <b>removed/.test(pv), pv);
+    assert.ok(/Wrapper folder <code>repo-main\/<\/code> → <b>removed/.test(pv) && /Account: <b>@tester/.test(pv), pv);
     assert.ok(/New files \(added\): <b>2<\/b>/.test(pv) && /Existing files replaced: <b>1<\/b>/.test(pv) && /Identical \(not touched\): <b>2<\/b>/.test(pv), pv);
     assert.ok(kbHas(last().kb, 'gh_confirm') && kbHas(last().kb, 'gh_wrap') && kbHas(last().kb, 'gh_del'));
 
@@ -255,6 +273,10 @@ const zipOf = (files, wrapper) => {
     await flow.handleMessage({ chat: { id: 1 }, message_id: 61, text: 'my custom message' });
     assert.ok(/my custom message/.test(last().text));
 
+    const heldBuf = flow._sessions.get(1).analysis.zipBuf;
+    assert.ok(heldBuf.some(b => b !== 0), 'ZIP is held in RAM while the preview is open');
+    assert.ok(flow._sessions.get(1).analysis.timer, 'abandoned previews expire');
+
     // somebody else pushes between preview and confirm -> preview is refreshed, nothing is pushed
     const before = stats.commits;
     const m2 = new Map(currentFiles()); m2.set('intruder.txt', { sha: putBlob(Buffer.from('i')), mode: '100644' });
@@ -265,10 +287,129 @@ const zipOf = (files, wrapper) => {
 
     await press('gh_confirm');
     assert.ok(/Pushed!/.test(last().text), last().text);
-    assert.ok(/3 file\(s\) in <b>1 commit/.test(last().text), last().text);
+    assert.ok(/3 file\(s\) in <b>1 commit/.test(last().text) && /@tester/.test(last().text), last().text);
     assert.strictEqual(repo.commits.get(repo.head).message, 'my custom message');
     assert.ok(currentFiles().has('src/c.js') && currentFiles().has('intruder.txt'), 'untouched files stay');
-    console.log('ok  telegram flow: token -> repo -> zip -> preview -> toggles -> stale refresh -> confirm -> pushed');
+    assert.ok(!flow._sessions.get(1).analysis, 'analysis dropped after the push');
+    assert.ok(heldBuf.every(b => b === 0), 'ZIP bytes are zero-filled after the push');
+    console.log('ok  telegram flow: token -> repo -> zip -> preview -> toggles -> stale refresh -> confirm -> pushed -> zip wiped');
+
+    // ================================================================ 4b) undo / restore
+    const externalCommit = name => { const m3 = new Map(currentFiles()); m3.set(name, { sha: putBlob(Buffer.from(name)), mode: '100644' }); repo.head = putCommit(putTree(m3), [repo.head], 'ext ' + name); };
+    await press('gh_hist');
+    assert.ok(/Undo \/ Restore/.test(last().text) && /my custom message/.test(last().text), last().text);
+    assert.ok(kbHas(last().kb, 'gh_undo_1') && kbHas(last().kb, 'gh_undo_4') && !kbHas(last().kb, 'gh_undo_5'), 'one button per commit that can be undone (history has 5 commits)');
+
+    const filesBefore = new Map([...currentFiles()].map(([k, v]) => [k, v.sha + v.mode]));
+    const headBefore = repo.head;
+    await press('gh_undo_1');
+    let rt = last().text;
+    assert.ok(/Files back to older content: <b>1<\/b>/.test(rt) && /brought back: <b>0<\/b>/.test(rt) && /added by those commits\): <b>2<\/b>/.test(rt), rt);
+    assert.ok(kbHas(last().kb, 'gh_undoy'));
+    await press('gh_rlist');
+    assert.ok(last().kind === 'doc' && /src\/c\.js/.test(last().text) && /start\.sh/.test(last().text));
+    await press('gh_undoy');
+    assert.ok(/Restored!/.test(last().text), last().text);
+    let nowFiles = currentFiles();
+    assert.ok(!nowFiles.has('src/c.js') && !nowFiles.has('zip-new.txt') && nowFiles.has('intruder.txt'));
+    assert.strictEqual(nowFiles.get('start.sh').sha, gitSha(Buffer.from('#!/bin/bash\necho NEW\n')), 'start.sh is back to its older content');
+    const rc = repo.commits.get(repo.head);
+    assert.strictEqual(rc.parents[0], headBefore, 'restore = new commit on top, parent is the old head');
+    assert.ok(/^Restore: undo last 1 commit /.test(rc.message));
+
+    // undo the undo -> exactly the state before
+    await press('gh_hist'); await press('gh_undo_1');
+    assert.ok(/brought back: <b>2<\/b>/.test(last().text) && /older content: <b>1<\/b>/.test(last().text), last().text);
+    await press('gh_undoy');
+    assert.ok(/Restored!/.test(last().text));
+    const nowMap = new Map([...currentFiles()].map(([k, v]) => [k, v.sha + v.mode]));
+    assert.deepStrictEqual([...nowMap].sort(), [...filesBefore].sort(), 'undoing the undo gives the exact same files');
+
+    // branch moves after the list was loaded / after the preview -> nothing is restored
+    await press('gh_hist');
+    externalCommit('late1.txt');
+    await press('gh_undo_1');
+    assert.ok(/branch changed since the list was loaded/.test(last().text));
+    await press('gh_undo_1');
+    const headSeen = repo.head;
+    externalCommit('late2.txt');
+    await press('gh_undoy');
+    assert.ok(/nothing was restored/.test(last().text));
+    assert.strictEqual(currentFiles().has('late2.txt'), true);
+    assert.notStrictEqual(repo.head, headSeen);
+    console.log('ok  undo / restore: preview counts, one restore commit, undo of the undo, stale branch refused');
+
+    // ================================================================ 5) several accounts
+    await press('gh_home');
+    assert.ok(kbHas(last().kb, 'gh_accts') && /Account: <b>@tester/.test(last().text));
+    await press('gh_addtoken');
+    await flow.handleMessage({ chat: { id: 1 }, message_id: 70, text: TOKEN2 });
+    assert.ok(/Account added: <b>@second/.test(last().text) && rows.length === 2);
+
+    await press('gh_repos_0');                                     // second account is active now
+    assert.strictEqual(lastReposAuth, 'second', 'repo list must use the active account token');
+    assert.ok(/second\/blog/.test(JSON.stringify(last().kb)) && !/me\/site/.test(JSON.stringify(last().kb)));
+
+    await press('gh_accts');
+    assert.ok(kbHas(last().kb, 'gh_a_tester') && kbHas(last().kb, 'gh_a_second') && kbHas(last().kb, 'gh_rm_tester'));
+    assert.ok(/✅ @second/.test(JSON.stringify(last().kb)), 'active account is marked');
+    await press('gh_a_tester');
+    assert.strictEqual(lastReposAuth, 'tester', 'switching account lists that account\'s repos');
+    assert.ok(/me\/site/.test(JSON.stringify(last().kb)));
+    await press('gh_home');
+    assert.ok(/not selected/.test(last().text), 'repo selection resets when the account changes');
+
+    await flow.handleMessage({ chat: { id: 1 }, message_id: 80, document: { file_id: 'F2', file_name: 'x.zip', file_size: 10 } });
+    assert.ok(/open the GitHub menu first/.test(last().text), 'ZIP without a repo is not pushed anywhere');
+
+    await press('gh_repos_0'); await press('gh_repo_0');
+    await flow.handleMessage({ chat: { id: 1 }, message_id: 81, document: { file_id: 'F3', file_name: 'again.zip', file_size: server.zipBuf.length } });
+    assert.ok(/Account: <b>@tester/.test(last().text), 'preview names the account that will push');
+    const cancelBuf = flow._sessions.get(1).analysis.zipBuf;
+    await press('gh_cancel');
+    assert.ok(!flow._sessions.get(1).analysis && cancelBuf.every(b => b === 0), 'Cancel wipes the ZIP too');
+
+    // an abandoned preview wipes itself after the TTL
+    const flowTtl = createGithubPushFlow({ getBot: () => bot, zipTtlMs: 150, store: { list: async () => rows.map(r => ({ ...r })), upsert: async () => {}, remove: async () => {} } });
+    const pressT = async data => flowTtl.handleCallback({ message: { chat: { id: 3 }, message_id: 5 }, data });
+    await pressT('gh_a_tester'); await pressT('gh_repos_0'); await pressT('gh_repo_0');
+    await flowTtl.handleMessage({ chat: { id: 3 }, message_id: 95, document: { file_id: 'F5', file_name: 'idle.zip', file_size: server.zipBuf.length } });
+    const idleBuf = flowTtl._sessions.get(3).analysis.zipBuf;
+    assert.ok(idleBuf.some(b => b !== 0));
+    await new Promise(r => setTimeout(r, 450));
+    assert.ok(!flowTtl._sessions.get(3).analysis && idleBuf.every(b => b === 0), 'abandoned preview is wiped after the TTL');
+    await pressT('gh_confirm');
+    assert.ok(/Session expired/.test(last().text));
+
+    // a failed analysis wipes the downloaded bytes as well
+    server.zipBuf = Buffer.from('this is not a zip');
+    await flow.handleMessage({ chat: { id: 1 }, message_id: 96, document: { file_id: 'F6', file_name: 'bad.zip', file_size: 17 } });
+    assert.ok(/not a valid ZIP/.test(last().text) && !flow._sessions.get(1).analysis);
+    console.log('ok  zip wiped on cancel, on timeout and on failure');
+
+    // a second chat that has 2 accounts but has not chosen one must choose first
+    const press2 = async data => flow.handleCallback({ message: { chat: { id: 2 }, message_id: 9 }, data });
+    await press2('gh_home');
+    assert.ok(/Choose an account/.test(last().text) && kbHas(last().kb, 'gh_a_second'));
+    await flow.handleMessage({ chat: { id: 2 }, message_id: 90, document: { file_id: 'F4', file_name: 'x.zip', file_size: 10 } });
+    assert.ok(!/Pushed|Account: <b>/.test(last().text), 'no push without a chosen account');
+
+    // re-adding the same login replaces its token
+    await press('gh_addtoken');
+    await flow.handleMessage({ chat: { id: 1 }, message_id: 91, text: TOKEN });
+    assert.ok(/Token updated: <b>@tester/.test(last().text) && rows.length === 2);
+
+    // remove (asks first)
+    await press('gh_rm_second');
+    assert.ok(/Remove <b>@second/.test(last().text) && rows.length === 2);
+    await press('gh_rmy_second');
+    assert.strictEqual(rows.length, 1);
+    await press('gh_home');
+    assert.ok(/Account: <b>@tester/.test(last().text), 'single remaining account is used automatically');
+    await press('gh_rmy_tester');
+    await press('gh_home');
+    assert.ok(kbHas(last().kb, 'gh_addtoken') && /No GitHub account added yet/.test(last().text));
+    console.log('ok  multiple accounts: add, switch, per-account repos, remove, re-add, forced choice');
 
     server.close();
     console.log('\nALL GITHUB PUSH TESTS PASSED');

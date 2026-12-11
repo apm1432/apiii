@@ -2,8 +2,13 @@
 // Telegram flow for "🐙 GitHub Push" (admin only - admin_bot.js already filters by ADMIN_TG_ID before calling us).
 //
 //   🐙 GitHub Push -> add token -> pick repo -> send ZIP -> preview (new / replace / identical) -> ✅ Confirm -> 1 commit
+//   ⏪ Undo / Restore -> last 5 commits -> "undo last N" -> preview of what changes -> ✅ Confirm -> 1 restore commit
 //
-// Callback data all starts with "gh_". The token is stored encrypted (AES-256-GCM) in the AppSetting collection.
+// The ZIP lives only in RAM (never written to disk). It is wiped (zero-filled) as soon as the push is done / cancelled /
+// fails, and automatically after GITHUB_PUSH_ZIP_TTL_MS (default 20 min) if a preview is abandoned.
+//
+// Callback data all starts with "gh_". Several GitHub accounts (tokens) can be saved; all tokens are stored encrypted
+// (AES-256-GCM) in ONE AppSetting document. Each chat works with one "active" account at a time.
 
 const crypto = require('crypto');
 const axios = require('axios');
@@ -11,7 +16,10 @@ const gh = require('./githubPush');
 
 const PAGE_SIZE = 8;
 const MAX_TG_DOWNLOAD = 20 * 1024 * 1024;        // Telegram Bot API: bots can download files up to 20 MB
-const SETTING_KEY = 'githubPushToken';
+const SETTING_KEY = 'githubPushAccounts';
+const OLD_SETTING_KEY = 'githubPushToken';          // single-token version -> imported automatically
+const LOGIN_RE = '[A-Za-z0-9-]{1,39}';
+const DEFAULT_ZIP_TTL_MS = parseInt(process.env.GITHUB_PUSH_ZIP_TTL_MS, 10) || 20 * 60 * 1000;
 
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const fmtBytes = n => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
@@ -40,31 +48,63 @@ function decrypt(blob) {
 
 function mongoStore() {
     const AppSetting = require('../models/AppSetting');
+    const readRows = async () => {
+        const row = await AppSetting.findOne({ key: SETTING_KEY }).lean();
+        if (row && row.value && Array.isArray(row.value.accounts)) return row.value.accounts;
+        // first run after the upgrade: import the old single token
+        const old = await AppSetting.findOne({ key: OLD_SETTING_KEY }).lean();
+        if (old && old.value && old.value.enc && old.value.login) return [{ login: old.value.login, enc: old.value.enc }];
+        return [];
+    };
+    const writeRows = rows => AppSetting.updateOne({ key: SETTING_KEY }, { $set: { value: { accounts: rows } } }, { upsert: true });
     return {
-        async load() {
-            const row = await AppSetting.findOne({ key: SETTING_KEY }).lean();
-            if (!row || !row.value || !row.value.enc) return null;
-            const token = decrypt(row.value.enc);
-            return token ? { token, login: row.value.login || '' } : null;
+        async list() {
+            const out = [];
+            for (const r of await readRows()) { const token = decrypt(r.enc); if (token) out.push({ login: r.login, token }); }
+            return out;
         },
-        async save(token, login) {
-            await AppSetting.updateOne({ key: SETTING_KEY }, { $set: { value: { enc: encrypt(token), login } } }, { upsert: true });
+        async upsert(login, token) {
+            const rows = (await readRows()).filter(r => r.login.toLowerCase() !== login.toLowerCase());
+            rows.push({ login, enc: encrypt(token) });
+            await writeRows(rows);
         },
-        async clear() { await AppSetting.deleteOne({ key: SETTING_KEY }); }
+        async remove(login) {
+            await writeRows((await readRows()).filter(r => r.login.toLowerCase() !== login.toLowerCase()));
+        }
     };
 }
 
 // ---- the flow ------------------------------------------------------------------------------------------------
-function createGithubPushFlow({ getBot, store } = {}) {
+function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
     store = store || mongoStore();
+    const ttl = zipTtlMs || DEFAULT_ZIP_TTL_MS;
     const sessions = new Map();                        // chatId -> { repos, repo, awaiting, analysis, busy }
     const S = chatId => { if (!sessions.has(chatId)) sessions.set(chatId, {}); return sessions.get(chatId); };
 
-    let cached;                                        // undefined = not loaded yet, null = no token
-    async function getAccount() {
-        if (cached === undefined) { try { cached = await store.load(); } catch (e) { cached = null; } }
-        return cached;
+    let accounts;                                      // [{login, token}] ; undefined = not loaded yet
+    async function loadAccounts(force) {
+        if (accounts === undefined || force) { try { accounts = await store.list(); } catch (e) { accounts = accounts || []; } }
+        return accounts;
     }
+    // The account this chat works with: the chosen one, or the only one. null = none saved / must choose.
+    async function getActive(chatId) {
+        const list = await loadAccounts();
+        const s = S(chatId);
+        let a = s.account && list.find(x => x.login === s.account);
+        if (!a && list.length === 1) a = list[0];
+        s.account = a ? a.login : null;
+        return a || null;
+    }
+    // Releases a loaded ZIP: stops its expiry timer, zero-fills the bytes, drops every reference.
+    function dropAnalysis(s) {
+        const a = s.analysis;
+        if (a) {
+            if (a.timer) clearTimeout(a.timer);
+            if (a.zipBuf) { try { a.zipBuf.fill(0); } catch (e) { /* already gone */ } }
+        }
+        s.analysis = null;
+    }
+    function resetWork(s) { s.repos = null; s.repo = null; dropAnalysis(s); s.commitMessage = null; s.restore = null; s.history = null; }
 
     // ---- small telegram helpers ----
     async function show(chatId, messageId, text, keyboard) {
@@ -83,23 +123,41 @@ function createGithubPushFlow({ getBot, store } = {}) {
     async function showHome(chatId, messageId) {
         const s = S(chatId);
         s.awaiting = null;
-        const acc = await getAccount();
-        if (!acc) {
+        const list = await loadAccounts();
+        if (!list.length) {
             return show(chatId, messageId,
-                `🐙 <b>GitHub Push</b>\n\nNo GitHub token saved yet.\n\nTap <b>Add Token</b>, then send your Personal Access Token.\n• Classic token: scope <code>repo</code>\n• Fine-grained token: repository access + <b>Contents: Read and write</b>`,
-                [[{ text: '🔑 Add Token', callback_data: 'gh_addtoken' }], [{ text: '🔙 Back to Menu', callback_data: 'main_menu' }]]);
+                `🐙 <b>GitHub Push</b>\n\nNo GitHub account added yet.\n\nTap <b>Add Account</b>, then send a Personal Access Token.\n• Classic token: scope <code>repo</code>\n• Fine-grained token: repository access + <b>Contents: Read and write</b>\n\nYou can add several accounts and switch between them.`,
+                [[{ text: '➕ Add Account', callback_data: 'gh_addtoken' }], [{ text: '🔙 Back to Menu', callback_data: 'main_menu' }]]);
         }
+        const acc = await getActive(chatId);
+        if (!acc) return showAccounts(chatId, messageId);        // several accounts and none chosen yet
         const kb = [[{ text: '📂 Select Repo', callback_data: 'gh_repos_0' }]];
-        if (s.repo) kb.push([{ text: '📦 Send ZIP & Push', callback_data: 'gh_zip' }]);
-        kb.push([{ text: '🔑 Change Token', callback_data: 'gh_addtoken' }, { text: '🗑 Remove Token', callback_data: 'gh_rmtoken' }]);
+        if (s.repo) { kb.push([{ text: '📦 Send ZIP & Push', callback_data: 'gh_zip' }]); kb.push([{ text: '⏪ Undo / Restore commits', callback_data: 'gh_hist' }]); }
+        kb.push([{ text: `👥 Accounts (${list.length})`, callback_data: 'gh_accts' }, { text: '➕ Add Account', callback_data: 'gh_addtoken' }]);
         kb.push([{ text: '🔙 Back to Menu', callback_data: 'main_menu' }]);
         return show(chatId, messageId,
             `🐙 <b>GitHub Push</b>\n\n👤 Account: <b>@${esc(acc.login)}</b>\n📂 Repo: ${s.repo ? `<b>${esc(s.repo.full_name)}</b>` : '<i>not selected</i>'}`, kb);
     }
 
+    async function showAccounts(chatId, messageId) {
+        const s = S(chatId);
+        s.awaiting = null;
+        const list = await loadAccounts();
+        if (!list.length) return showHome(chatId, messageId);
+        const active = await getActive(chatId);
+        const kb = list.map(a => [
+            { text: `${active && active.login === a.login ? '✅' : '👤'} @${a.login}`, callback_data: `gh_a_${a.login}` },
+            { text: '🗑', callback_data: `gh_rm_${a.login}` }
+        ]);
+        kb.push([{ text: '➕ Add Account', callback_data: 'gh_addtoken' }]);
+        kb.push([{ text: '🔙 Back', callback_data: active ? 'gh_home' : 'main_menu' }]);
+        return show(chatId, messageId,
+            `👥 <b>GitHub accounts</b> (${list.length})\n\nTap an account to work with it. 🗑 removes its saved token.\n${active ? `Active: <b>@${esc(active.login)}</b>` : '<i>Choose an account to continue.</i>'}`, kb);
+    }
+
     async function showRepos(chatId, messageId, page, refresh) {
         const s = S(chatId);
-        const acc = await getAccount();
+        const acc = await getActive(chatId);
         if (!acc) return showHome(chatId, messageId);
         if (!s.repos || refresh) {
             await show(chatId, messageId, '⏳ Loading your repositories…', []);
@@ -124,10 +182,10 @@ function createGithubPushFlow({ getBot, store } = {}) {
     async function showRepoReady(chatId, messageId) {
         const s = S(chatId);
         s.awaiting = 'zip';
-        s.analysis = null;
+        dropAnalysis(s);
         return show(chatId, messageId,
             `📂 Repo: <b>${esc(s.repo.full_name)}</b>\n\n📦 Now send the <b>ZIP file</b> here (as a document, max 20 MB).\n\nIf the ZIP has a wrapper folder (like <code>repo-main/</code>) it is removed automatically — you will see the details before anything is pushed.`,
-            [[{ text: '📂 Change Repo', callback_data: 'gh_repos_0' }], [{ text: '🔙 Back', callback_data: 'gh_home' }]]);
+            [[{ text: '⏪ Undo / Restore commits', callback_data: 'gh_hist' }], [{ text: '📂 Change Repo', callback_data: 'gh_repos_0' }], [{ text: '🔙 Back', callback_data: 'gh_home' }]]);
     }
 
     async function showError(chatId, messageId, e) {
@@ -152,6 +210,7 @@ function createGithubPushFlow({ getBot, store } = {}) {
         const p = a.plan;
         const L = [];
         L.push(`🐙 <b>${esc(s.repo.full_name)}</b> · branch <code>${esc(a.branch)}</code>`);
+        L.push(`👤 Account: <b>@${esc(a.account)}</b>`);
         L.push(`📦 <code>${esc(clip(a.zipName, 60))}</code> — ${a.parsed.files.length} files, ${fmtBytes(a.zipBytes)}`);
         if (a.parsed.wrapper) {
             L.push(p.strip
@@ -222,8 +281,8 @@ function createGithubPushFlow({ getBot, store } = {}) {
         const name = doc.file_name || 'upload.zip';
         const isZip = /\.zip$/i.test(name) || /zip/i.test(doc.mime_type || '');
         if (!isZip) { await bot.sendMessage(chatId, '⚠️ Please send a <b>.zip</b> file.', { parse_mode: 'HTML' }); return true; }
-        const acc = await getAccount();
-        if (!acc) { await send(chatId, '🔑 First add a GitHub token.', [[{ text: '🐙 GitHub Push', callback_data: 'gh_home' }]]); return true; }
+        const acc = await getActive(chatId);
+        if (!acc) { await send(chatId, '🔑 First add / choose a GitHub account.', [[{ text: '🐙 GitHub Push', callback_data: 'gh_home' }]]); return true; }
         if (!s.repo) { await send(chatId, '📂 First select a repository.', [[{ text: '📂 Select Repo', callback_data: 'gh_repos_0' }]]); return true; }
         if (s.busy) { await bot.sendMessage(chatId, '⏳ Another push is still running.'); return true; }
         if (doc.file_size && doc.file_size > MAX_TG_DOWNLOAD) {
@@ -233,26 +292,32 @@ function createGithubPushFlow({ getBot, store } = {}) {
 
         s.busy = true;
         s.awaiting = null;
+        dropAnalysis(s);                                  // a previous, unconfirmed ZIP is wiped first
+        let zipBuf = null;
         const statusId = await send(chatId, '⏳ Downloading ZIP…');
         try {
             const url = await bot.getFileLink(doc.file_id);
             const res = await axios.get(url, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: MAX_TG_DOWNLOAD + 1024 * 1024 });
-            const zipBuf = Buffer.from(res.data);
+            zipBuf = Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data);     // no second copy in RAM
 
             await show(chatId, statusId, '⏳ Unpacking & comparing with the repository…', []);
             const parsed = await gh.parseZip(zipBuf);
             const { branch, head, remote } = await loadRemote(acc.token, s.repo.full_name);
 
             s.analysis = {
-                zipName: name, zipBytes: zipBuf.length, parsed, branch, head, remote,
+                account: acc.login, zipName: name, zipBytes: zipBuf.length, zipBuf, parsed, branch, head, remote,
                 options: { stripWrapper: true, deleteMissing: false }
             };
             s.commitMessage = null;
+            const mine = s.analysis;
+            mine.timer = setTimeout(() => { if (s.analysis === mine && !s.busy) dropAnalysis(s); }, ttl);   // abandoned preview -> wipe
+            if (mine.timer.unref) mine.timer.unref();
             recompute(s);
             await showPreview(chatId, statusId);
         } catch (e) {
             console.error('[github push] analyze failed:', e.message);
-            s.analysis = null;
+            dropAnalysis(s);
+            if (zipBuf) { try { zipBuf.fill(0); } catch (err) { /* ignore */ } }
             await showError(chatId, statusId, e);
         } finally {
             s.busy = false;
@@ -263,8 +328,8 @@ function createGithubPushFlow({ getBot, store } = {}) {
     // ---- pushing ----
     async function doPush(chatId, messageId) {
         const s = S(chatId);
-        const acc = await getAccount();
-        if (!acc || !s.analysis) return show(chatId, messageId, '⚠️ Session expired. Send the ZIP again.', [[{ text: '🐙 GitHub Menu', callback_data: 'gh_home' }]]);
+        const acc = await getActive(chatId);
+        if (!acc || !s.analysis || s.analysis.account !== acc.login) return show(chatId, messageId, '⚠️ Session expired. Send the ZIP again.', [[{ text: '🐙 GitHub Menu', callback_data: 'gh_home' }]]);
         if (s.busy) return;
         s.busy = true;
         try {
@@ -297,16 +362,152 @@ function createGithubPushFlow({ getBot, store } = {}) {
             });
             const summary = `🆕 ${p.added.length} new · ♻️ ${p.changed.length} replaced` + (p.deleted.length ? ` · 🗑 ${p.deleted.length} deleted` : '');
             await show(chatId, messageId,
-                `✅ <b>Pushed!</b>\n\n📂 ${esc(s.repo.full_name)} · <code>${esc(a.branch)}</code>\n${summary}\n📤 ${result.files} file(s) in <b>1 commit</b>\n🔗 <a href="${esc(result.url)}">${esc(result.commitSha.slice(0, 7))}</a>`,
-                [[{ text: '📦 Push another ZIP', callback_data: 'gh_zip' }], [{ text: '🐙 GitHub Menu', callback_data: 'gh_home' }]]);
-            s.analysis = null;
+                `✅ <b>Pushed!</b>\n\n📂 ${esc(s.repo.full_name)} · <code>${esc(a.branch)}</code>\n👤 @${esc(acc.login)}\n${summary}\n📤 ${result.files} file(s) in <b>1 commit</b>\n🔗 <a href="${esc(result.url)}">${esc(result.commitSha.slice(0, 7))}</a>`,
+                [[{ text: '📦 Push another ZIP', callback_data: 'gh_zip' }, { text: '⏪ Undo this push', callback_data: 'gh_hist' }], [{ text: '🐙 GitHub Menu', callback_data: 'gh_home' }]]);
+            dropAnalysis(s);
             s.commitMessage = null;
         } catch (e) {
             console.error('[github push] push failed:', e.message);
-            await showError(chatId, messageId, new Error(`${e.message}\n\nNothing was changed on GitHub (the branch only moves at the very last step).`));
+            dropAnalysis(s);
+            await showError(chatId, messageId, new Error(`${e.message}\n\nNothing was changed on GitHub (the branch only moves at the very last step).\nThe ZIP was wiped from the server - send it again to retry.`));
         } finally {
             s.busy = false;
         }
+    }
+
+    // ================================================================= Undo / Restore =================================================================
+    const ago = iso => {
+        if (!iso) return '';
+        const m = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+        if (m < 1) return 'just now';
+        if (m < 60) return `${m} min ago`;
+        const h = Math.round(m / 60);
+        return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} d ago`;
+    };
+    const commitLine = (c, i) => `${i}. <code>${esc(c.sha.slice(0, 7))}</code> ${esc(clip(c.message, 55))} · ${esc(ago(c.date))} · @${esc(c.author)}`;
+
+    async function showHistory(chatId, messageId, note) {
+        const s = S(chatId);
+        const acc = await getActive(chatId);
+        if (!acc) return showHome(chatId, messageId);
+        if (!s.repo) return showRepos(chatId, messageId, 0, false);
+        s.restore = null;
+        await show(chatId, messageId, '⏳ Loading recent commits…', []);
+        try {
+            const repo = await gh.getRepo(acc.token, s.repo.full_name);
+            if (repo.archived) throw new Error('This repository is archived (read-only).');
+            const branch = repo.default_branch;
+            const commits = await gh.listCommits(acc.token, s.repo.full_name, branch, 6);
+            if (commits.length < 2) {
+                return show(chatId, messageId, `⏪ <b>${esc(s.repo.full_name)}</b> · <code>${esc(branch)}</code>\n\nOnly ${commits.length} commit(s) on this branch — there is nothing to go back to.`,
+                    [[{ text: '🔙 Back', callback_data: 'gh_home' }]]);
+            }
+            s.history = { branch, commits, account: acc.login };
+            const maxUndo = Math.min(5, commits.length - 1);
+            const kb = [];
+            for (let n = 1; n <= maxUndo; n++) kb.push([{ text: `↩️ Undo last ${n} commit${n > 1 ? 's' : ''}`, callback_data: `gh_undo_${n}` }]);
+            kb.push([{ text: '🔙 Back', callback_data: 'gh_home' }]);
+            return show(chatId, messageId,
+                `${note ? note + '\n\n' : ''}⏪ <b>Undo / Restore</b>\n📂 <b>${esc(s.repo.full_name)}</b> · branch <code>${esc(branch)}</code> · 👤 @${esc(acc.login)}\n\n` +
+                `Latest commits (1 = newest):\n${commits.slice(0, 5).map((c, i) => commitLine(c, i + 1)).join('\n')}\n\n` +
+                `Pick how many to undo. You will see exactly which files change before anything happens.`, kb);
+        } catch (e) {
+            console.error('[github push] history failed:', e.message);
+            return showError(chatId, messageId, e);
+        }
+    }
+
+    function renderRestore(s) {
+        const r = s.restore;
+        const d = r.diff;
+        const total = d.reverted.length + d.restored.length + d.removed.length;
+        const L = [];
+        L.push(`⏪ <b>Undo last ${r.n} commit${r.n > 1 ? 's' : ''}</b>`);
+        L.push(`📂 <b>${esc(s.repo.full_name)}</b> · branch <code>${esc(r.branch)}</code> · 👤 @${esc(r.account)}`);
+        L.push('', 'Commits that will be undone:');
+        r.undone.forEach((c, i) => L.push(commitLine(c, i + 1)));
+        L.push('', `Repo goes back to the state of <code>${esc(r.target.sha.slice(0, 7))}</code> — ${esc(clip(r.target.message, 60))}`);
+        if (r.undone.some(c => c.author.toLowerCase() !== r.account.toLowerCase())) L.push('⚠️ Some of these commits were made by someone else.');
+        L.push('', '━━━━━━━━━━━━━━');
+        L.push(`♻️ Files back to older content: <b>${d.reverted.length}</b>`);
+        L.push(`🆕 Deleted files brought back: <b>${d.restored.length}</b>`);
+        L.push(`🗑 Files removed (added by those commits): <b>${d.removed.length}</b>`);
+        L.push(`⏭ Unchanged: <b>${d.same}</b>`);
+        L.push('━━━━━━━━━━━━━━');
+        if (r.approx) L.push('⚠️ The repo is very large — counts may be approximate (the restore itself is exact).');
+        if (!total) L.push('✅ Nothing would change — the files are already identical to that state.');
+        else L.push('ℹ️ Done as ONE new commit on top (history is kept, nothing is force-pushed), so you can undo it again later.');
+        const kb = [];
+        if (total) kb.push([{ text: '✅ Confirm Restore', callback_data: 'gh_undoy' }, { text: '❌ Cancel', callback_data: 'gh_hist' }]);
+        else kb.push([{ text: '🔙 Back', callback_data: 'gh_hist' }]);
+        if (total) kb.push([{ text: '📄 File list', callback_data: 'gh_rlist' }]);
+        return { text: L.join('\n'), kb };
+    }
+
+    async function showUndoPreview(chatId, messageId, n) {
+        const s = S(chatId);
+        const acc = await getActive(chatId);
+        const h = s.history;
+        if (!acc || !h || !h.commits[n] || h.account !== acc.login) return showHistory(chatId, messageId);
+        await show(chatId, messageId, '⏳ Comparing the two states…', []);
+        try {
+            const head = await gh.getHead(acc.token, s.repo.full_name, h.branch);
+            if (!head || head.commitSha !== h.commits[0].sha) {
+                return showHistory(chatId, messageId, '🔄 <b>The branch changed since the list was loaded — fresh list below.</b>');
+            }
+            const target = h.commits[n];
+            const cur = await gh.getRemoteTree(acc.token, s.repo.full_name, head.treeSha);
+            const tgt = await gh.getRemoteTree(acc.token, s.repo.full_name, target.tree);
+            s.restore = { n, branch: h.branch, account: acc.login, head, target, undone: h.commits.slice(0, n), diff: gh.diffTrees(cur, tgt), approx: cur.truncated || tgt.truncated };
+            const { text, kb } = renderRestore(s);
+            return show(chatId, messageId, text, kb);
+        } catch (e) {
+            console.error('[github push] restore preview failed:', e.message);
+            return showError(chatId, messageId, e);
+        }
+    }
+
+    async function doRestore(chatId, messageId) {
+        const s = S(chatId);
+        const acc = await getActive(chatId);
+        const r = s.restore;
+        if (!acc || !r || r.account !== acc.login) return show(chatId, messageId, '⚠️ Session expired. Open the history again.', [[{ text: '⏪ History', callback_data: 'gh_hist' }]]);
+        if (s.busy) return;
+        s.busy = true;
+        try {
+            const head = await gh.getHead(acc.token, s.repo.full_name, r.branch);
+            if (!head || head.commitSha !== r.head.commitSha) {
+                s.restore = null;
+                await showHistory(chatId, messageId, '🔄 <b>The branch changed since the preview — nothing was restored. Fresh list below.</b>');
+                return;
+            }
+            await show(chatId, messageId, `⏪ Restoring <b>${esc(s.repo.full_name)}</b> to <code>${esc(r.target.sha.slice(0, 7))}</code>…`, []);
+            const message = `Restore: undo last ${r.n} commit${r.n > 1 ? 's' : ''} (back to ${r.target.sha.slice(0, 7)}) via Telegram bot`;
+            const out = await gh.restoreToTree({ token: acc.token, repo: s.repo.full_name, branch: r.branch, head, treeSha: r.target.tree, message });
+            const d = r.diff;
+            await show(chatId, messageId,
+                `✅ <b>Restored!</b>\n\n📂 ${esc(s.repo.full_name)} · <code>${esc(r.branch)}</code>\n👤 @${esc(acc.login)}\n` +
+                `♻️ ${d.reverted.length} reverted · 🆕 ${d.restored.length} brought back · 🗑 ${d.removed.length} removed\n🔗 <a href="${esc(out.url)}">${esc(out.commitSha.slice(0, 7))}</a>`,
+                [[{ text: '⏪ History', callback_data: 'gh_hist' }], [{ text: '🐙 GitHub Menu', callback_data: 'gh_home' }]]);
+            s.restore = null; s.history = null;
+        } catch (e) {
+            console.error('[github push] restore failed:', e.message);
+            await showError(chatId, messageId, new Error(`${e.message}\n\nNothing was changed on GitHub.`));
+        } finally {
+            s.busy = false;
+        }
+    }
+
+    async function sendRestoreList(chatId) {
+        const s = S(chatId);
+        if (!s.restore) return;
+        const r = s.restore;
+        const out = [`${s.repo.full_name} (${r.branch}) - undo last ${r.n} commit(s), back to ${r.target.sha.slice(0, 7)}`, ''];
+        const block = (title, rows) => { out.push(`== ${title} (${rows.length}) ==`); rows.forEach(x => out.push(x)); out.push(''); };
+        block('BACK TO OLDER CONTENT', r.diff.reverted);
+        block('BROUGHT BACK (deleted since)', r.diff.restored);
+        block('REMOVED (added since)', r.diff.removed);
+        await getBot().sendDocument(chatId, Buffer.from(out.join('\n'), 'utf8'), { caption: '📄 Restore preview' }, { filename: 'restore-preview.txt', contentType: 'text/plain' });
     }
 
     // ---- file list as a .txt document ----
@@ -336,16 +537,32 @@ function createGithubPushFlow({ getBot, store } = {}) {
             if (data === 'gh_addtoken') {
                 s.awaiting = 'token';
                 await show(chatId, messageId,
-                    '🔑 <b>Send your GitHub token now</b> (as a normal message).\n\nI will delete your message right after reading it.\n• Classic token: scope <code>repo</code>\n• Fine-grained: <b>Contents: Read and write</b> on the repos you want',
+                    '🔑 <b>Send the GitHub token now</b> (as a normal message). It can be for a new or an existing account.\n\nI will delete your message right after reading it.\n• Classic token: scope <code>repo</code>\n• Fine-grained: <b>Contents: Read and write</b> on the repos you want',
                     [[{ text: '🔙 Cancel', callback_data: 'gh_home' }]]);
                 return true;
             }
-            if (data === 'gh_rmtoken') {
-                await store.clear(); cached = null; sessions.delete(chatId);
-                await showHome(chatId, messageId);
+            if (data === 'gh_accts') { await showAccounts(chatId, messageId); return true; }
+            let m;
+            if ((m = data.match(new RegExp(`^gh_a_(${LOGIN_RE})$`)))) {          // choose account
+                const list = await loadAccounts();
+                const a = list.find(x => x.login === m[1]);
+                if (!a) { await showAccounts(chatId, messageId); return true; }
+                if (s.account !== a.login) { s.account = a.login; resetWork(s); }
+                await showRepos(chatId, messageId, 0, false);
                 return true;
             }
-            let m;
+            if ((m = data.match(new RegExp(`^gh_rm_(${LOGIN_RE})$`)))) {          // ask before removing
+                await show(chatId, messageId, `🗑 Remove <b>@${esc(m[1])}</b>?\n\nIts saved token is deleted from the bot. (The token itself stays valid on GitHub - revoke it there if you want.)`,
+                    [[{ text: '✅ Yes, remove', callback_data: `gh_rmy_${m[1]}` }, { text: '❌ No', callback_data: 'gh_accts' }]]);
+                return true;
+            }
+            if ((m = data.match(new RegExp(`^gh_rmy_(${LOGIN_RE})$`)))) {
+                await store.remove(m[1]);
+                await loadAccounts(true);
+                if (s.account === m[1]) { s.account = null; resetWork(s); }
+                await showAccounts(chatId, messageId);
+                return true;
+            }
             if ((m = data.match(/^gh_repos_(\d+|r)$/))) {
                 await showRepos(chatId, messageId, m[1] === 'r' ? 0 : parseInt(m[1], 10), m[1] === 'r');
                 return true;
@@ -365,6 +582,14 @@ function createGithubPushFlow({ getBot, store } = {}) {
             if (data === 'gh_zip') {
                 if (!s.repo) { await showRepos(chatId, messageId, 0, false); return true; }
                 await showRepoReady(chatId, messageId);
+                return true;
+            }
+
+            if (data === 'gh_hist') { await showHistory(chatId, messageId); return true; }
+            if ((m = data.match(/^gh_undo_([1-5])$/))) { await showUndoPreview(chatId, messageId, parseInt(m[1], 10)); return true; }
+            if (data === 'gh_undoy' || data === 'gh_rlist') {
+                if (!s.restore) { await show(chatId, messageId, '⚠️ Session expired. Open the history again.', [[{ text: '⏪ History', callback_data: 'gh_hist' }]]); return true; }
+                if (data === 'gh_rlist') await sendRestoreList(chatId); else await doRestore(chatId, messageId);
                 return true;
             }
 
@@ -389,7 +614,7 @@ function createGithubPushFlow({ getBot, store } = {}) {
                 return true;
             }
             if (data === 'gh_cancel') {
-                s.analysis = null; s.commitMessage = null;
+                dropAnalysis(s); s.commitMessage = null;
                 await showRepoReady(chatId, messageId);
                 return true;
             }
@@ -428,11 +653,15 @@ function createGithubPushFlow({ getBot, store } = {}) {
             const wait = await bot.sendMessage(chatId, '⏳ Checking token…');
             try {
                 const user = await gh.getUser(text);
-                await store.save(text, user.login);
-                cached = { token: text, login: user.login };
-                s.repos = null; s.repo = null; s.analysis = null;
+                const existed = (await loadAccounts()).some(a => a.login.toLowerCase() === user.login.toLowerCase());
+                await store.upsert(user.login, text);
+                await loadAccounts(true);
+                s.account = user.login;
+                resetWork(s);
                 s.awaiting = null;
-                await show(chatId, wait.message_id, `✅ Token saved for <b>@${esc(user.login)}</b>.\n🧹 Your message with the token was deleted from this chat.`, [[{ text: '📂 Select Repo', callback_data: 'gh_repos_0' }]]);
+                await show(chatId, wait.message_id,
+                    `✅ ${existed ? 'Token updated' : 'Account added'}: <b>@${esc(user.login)}</b> (now active).\n🧹 Your message with the token was deleted from this chat.`,
+                    [[{ text: '📂 Select Repo', callback_data: 'gh_repos_0' }], [{ text: '👥 Accounts', callback_data: 'gh_accts' }]]);
             } catch (e) {
                 await show(chatId, wait.message_id, `❌ ${esc(e.message)}\n\nSend a valid token, or go back.`, [[{ text: '🔙 Cancel', callback_data: 'gh_home' }]]);
             }
@@ -440,7 +669,7 @@ function createGithubPushFlow({ getBot, store } = {}) {
         }
 
         if (s.awaiting === 'repo') {
-            const acc = await getAccount();
+            const acc = await getActive(chatId);
             const name = text.replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
             if (!acc) { s.awaiting = null; return false; }
             if (!/^[\w.-]+\/[\w.-]+$/.test(name)) { await bot.sendMessage(chatId, '❌ Format must be owner/name, e.g. apm1432/apiii'); return true; }
@@ -467,8 +696,9 @@ function createGithubPushFlow({ getBot, store } = {}) {
     return {
         menuButton: { text: '🐙 GitHub Push', callback_data: 'gh_home' },
         handleCallback,
-        handleMessage
+        handleMessage,
+        _sessions: sessions                 // test hook only
     };
 }
 
-module.exports = { createGithubPushFlow };
+module.exports = { createGithubPushFlow, mongoStore };
