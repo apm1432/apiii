@@ -153,9 +153,13 @@ def _pool_members(pk):
 
 
 def _block_applies(requested_model) -> bool:
-    """True when manual model blocks must be honoured for this request: always for auto / round-robin
-    (pool) requests; for a request that names a model only when BLOCK_NAMED_TOO=1."""
-    return BLOCK_NAMED_TOO or _is_pool_request(requested_model)
+    """True when manual model blocks must be honoured for this request: ONLY for the main auto / round-robin
+    requests. A custom model (list) IGNORES manual blocks: a model you added to a custom list is served there even
+    while it is blocked for auto. A request that names a real model only honours blocks when BLOCK_NAMED_TOO=1."""
+    k = str(requested_model or "").strip().lower()
+    if k in CUSTOM_POOLS:
+        return False
+    return BLOCK_NAMED_TOO or k in _GENERIC_MODEL_ALIASES
 _DUR_UNITS = {"s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
               "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
               "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
@@ -2180,8 +2184,8 @@ def _pool_view():
             live = [by[_bk(n)] for n in p["models"] if _bk(n) in by]
             out.append({"name": p["name"], "models": list(p["models"]),
                         "missing": [n for n in p["models"] if _bk(n) not in by],
-                        "blocked": [n for n in live if _is_model_blocked(n)],
-                        "usable": [n for n in live if not _is_model_blocked(n)]})
+                        "blocked": [],        # manual blocks do not apply to custom models
+                        "usable": list(live)})
     out.sort(key=lambda x: x["name"].lower())
     return {"pools": out}
 
@@ -6061,7 +6065,7 @@ function updateUI(data){
             <button class="btn-s" data-n="${esc(p.name)}" onclick="poolCopy(this.dataset.n)" title="copy the model name">📋 Copy name</button>
             <button class="btn-s" data-n="${esc(p.name)}" onclick="poolOpen(this.dataset.n)">✏️ Edit</button></div>
           <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">${p.models.map(n=>'<span class="tag" style="'+(p.blocked.includes(n)?'color:#f87171;border-color:#7f1d1d;':(p.missing.includes(n)?'color:#fbbf24;border-color:#78350f;':''))+'">'+esc(n)+'</span>').join('')}</div></div>`).join('')||'<div class="sub" style="color:#6b7280;">No custom model yet. Press ➕ New custom model, e.g. name <b>autolite</b> with all your lite models ticked; then use <b>autolite</b> as the model name in your client.</div>'}
-        <div class="sub" style="margin-top:8px;color:#6b7280;">A request for a custom model uses only its ticked models (blocked ones are skipped). If none of them is usable the client gets an error - it never spills over to other models. Each custom model has its own round-robin, so 5 users at the same time get 5 different slots inside the list.</div>
+        <div class="sub" style="margin-top:8px;color:#6b7280;">A request for a custom model uses only its ticked models (manual blocks do NOT apply to custom models - a model blocked for auto still works here). If none of them is usable the client gets an error - it never spills over to other models. Each custom model has its own round-robin, so 5 users at the same time get 5 different slots inside the list.</div>
       </div>
     </details>
     <details class="cardx" ${cardOpen.usage?'open':''} ontoggle="cardToggle('usage',this.open)">
@@ -7210,8 +7214,8 @@ def proxy_chat():
                                     "rpd": 1500 if "flash" in requested_model.lower() else 50}]
                 for m_dict in cand_models:
                     m_name = m_dict["name"]
-                    if _is_pool_req and _is_model_blocked(m_name):
-                        continue                      # manually blocked (auto mode): never wait for it
+                    if _block_applies(requested_model) and _is_model_blocked(m_name):
+                        continue                      # manually blocked (main auto only, not custom models): never wait for it
                     eff = _effective_rpm(m_dict["rpm"])
                     for k in API_KEYS:
                         # switch ON: slots already used by this request are not waited for again.
