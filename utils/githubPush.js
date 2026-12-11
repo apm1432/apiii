@@ -218,6 +218,21 @@ async function parseZip(zipBuffer) {
 // ---------------------------------------------------------------------------------------------
 // Plan = what the push will do
 // ---------------------------------------------------------------------------------------------
+// Should the single top-level ZIP folder be removed? A real wrapper (repo-main/) must go, but a folder that is really
+// part of the repo (a ZIP holding only wapi/smart_router.py) must stay, otherwise the file lands in the repo root and
+// the real file is never updated. Decided by looking at the repo: whichever choice matches more existing files wins;
+// on a tie the folder is kept when it already exists in the repo.
+function suggestStrip(parsed, remote) {
+    if (!parsed.wrapper) return false;
+    let withWrapper = 0, withoutWrapper = 0;
+    for (const f of parsed.files) {
+        if (remote.files.has(f.segs.join('/'))) withWrapper++;
+        if (remote.files.has(f.segs.slice(1).join('/'))) withoutWrapper++;
+    }
+    if (withWrapper !== withoutWrapper) return withoutWrapper > withWrapper;
+    return !(remote.dirs.has(parsed.wrapper) || remote.files.has(parsed.wrapper));
+}
+
 function buildPlan(parsed, remote, { stripWrapper = true, deleteMissing = false } = {}) {
     const strip = !!(stripWrapper && parsed.wrapper);
     const added = [];
@@ -251,6 +266,20 @@ function buildPlan(parsed, remote, { stripWrapper = true, deleteMissing = false 
         }
     }
 
+    // new files whose file name already exists in the repo in ANOTHER folder (e.g. smart_router.py in the root while the
+    // repo has wapi/smart_router.py) = most likely a ZIP with the wrong folder layout -> the preview warns about it
+    const byName = new Map();
+    for (const p of remote.files.keys()) {
+        const n = p.split('/').pop();
+        if (!byName.has(n)) byName.set(n, []);
+        byName.get(n).push(p);
+    }
+    const lookalikes = [];
+    for (const a of added) {
+        const others = byName.get(a.path.split('/').pop());
+        if (others && others.length) lookalikes.push({ path: a.path, similar: others.slice(0, 3) });
+    }
+
     const missing = [];
     for (const p of remote.files.keys()) if (!zipPaths.has(p)) missing.push(p);
     const deleted = deleteMissing ? missing : [];
@@ -260,6 +289,7 @@ function buildPlan(parsed, remote, { stripWrapper = true, deleteMissing = false 
         strip, added, changed, unchanged, deleted,
         remoteOnly: missing.length,
         conflicts,
+        lookalikes,
         pushCount,
         tooMany: pushCount > MAX_PUSH_FILES
     };
@@ -395,7 +425,7 @@ async function restoreToTree({ token, repo, branch, head, treeSha, message }) {
 module.exports = {
     MAX_PUSH_FILES,
     getUser, listRepos, getRepo, getHead, getRemoteTree,
-    parseZip, buildPlan, pushPlan,
+    parseZip, buildPlan, suggestStrip, pushPlan,
     listCommits, diffTrees, restoreToTree,
     gitBlobSha
 };

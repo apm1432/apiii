@@ -231,6 +231,12 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
         L.push('━━━━━━━━━━━━━━');
         L.push(`📤 Will push: <b>${p.pushCount}</b> file(s) in <b>1 commit</b>`);
         L.push(`💬 <i>${esc(clip(s.commitMessage || defaultMessage(p), 150))}</i>`);
+        if (p.lookalikes && p.lookalikes.length) {
+            L.push('', '⚠️ <b>Check the folder layout</b> — these are pushed as NEW files, but a file with the same name already exists in another folder (the existing one is NOT updated):');
+            for (const x of p.lookalikes.slice(0, 5)) L.push(`• <code>${esc(x.path)}</code> ← repo has <code>${esc(x.similar.join(', '))}</code>`);
+            if (p.lookalikes.length > 5) L.push(`…and ${p.lookalikes.length - 5} more`);
+            L.push('Put the file in the same folder inside the ZIP (e.g. <code>wapi/smart_router.py</code>) and send it again.');
+        }
         if (a.remote.truncated) L.push('', '⚠️ The repo is very large — GitHub returned a partial file list, so the counts above may be approximate.');
         if (p.conflicts.length) {
             L.push('', '⛔ <b>File/folder name conflict</b> — cannot push:');
@@ -306,7 +312,7 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
 
             s.analysis = {
                 account: acc.login, zipName: name, zipBytes: zipBuf.length, zipBuf, parsed, branch, head, remote,
-                options: { stripWrapper: true, deleteMissing: false }
+                options: { stripWrapper: gh.suggestStrip(parsed, remote), deleteMissing: false }
             };
             s.commitMessage = null;
             const mine = s.analysis;
