@@ -104,7 +104,7 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
         }
         s.analysis = null;
     }
-    function resetWork(s) { s.repos = null; s.repo = null; dropAnalysis(s); s.commitMessage = null; s.restore = null; s.history = null; }
+    function resetWork(s) { s.branches = null; s.repos = null; s.repo = null; dropAnalysis(s); s.commitMessage = null; s.restore = null; s.history = null; }
 
     // ---- small telegram helpers ----
     async function show(chatId, messageId, text, keyboard) {
@@ -179,13 +179,41 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
             `📂 <b>Select a repository</b>\n@${esc(acc.login)} · ${s.repos.length} repo(s) you can push to\n\nTap one:`, kb);
     }
 
+    async function showBranches(chatId, messageId, page) {
+        const s = S(chatId);
+        const acc = await getActive(chatId);
+        if (!acc) return showHome(chatId, messageId);
+        if (!s.repo) return showRepos(chatId, messageId, 0, false);
+        if (!s.branches) {
+            await show(chatId, messageId, '⏳ Loading branches…', []);
+            try {
+                const repo = await gh.getRepo(acc.token, s.repo.full_name);
+                s.branches = await gh.listBranches(acc.token, s.repo.full_name, repo.default_branch);
+                s.defaultBranch = repo.default_branch;
+            } catch (e) { return showError(chatId, messageId, e); }
+        }
+        const pages = Math.max(1, Math.ceil(s.branches.length / PAGE_SIZE));
+        page = Math.min(Math.max(0, page), pages - 1);
+        const slice = s.branches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+        const cur = s.repo.branch || s.defaultBranch;
+        const kb = slice.map((b, i) => [{ text: `${b === cur ? '✅ ' : '🌿 '}${clip(b, 40)}${b === s.defaultBranch ? ' (default)' : ''}`, callback_data: `gh_brs_${page * PAGE_SIZE + i}` }]);
+        const nav = [];
+        if (page > 0) nav.push({ text: '⬅️ Prev', callback_data: `gh_br_${page - 1}` });
+        nav.push({ text: `${page + 1}/${pages}`, callback_data: `gh_br_${page}` });
+        if (page < pages - 1) nav.push({ text: 'Next ➡️', callback_data: `gh_br_${page + 1}` });
+        kb.push(nav);
+        kb.push([{ text: '✍️ Type branch name', callback_data: 'gh_brtype' }]);
+        kb.push([{ text: '🔙 Back', callback_data: 'gh_zip' }]);
+        return show(chatId, messageId, `🌿 <b>Select the branch to push to</b>\n📂 ${esc(s.repo.full_name)}\nCurrent: <b>${esc(cur || 'default')}</b>`, kb);
+    }
+
     async function showRepoReady(chatId, messageId) {
         const s = S(chatId);
         s.awaiting = 'zip';
         dropAnalysis(s);
         return show(chatId, messageId,
-            `📂 Repo: <b>${esc(s.repo.full_name)}</b>\n\n📦 Now send the <b>ZIP file</b> here (as a document, max 20 MB).\n\nIf the ZIP has a wrapper folder (like <code>repo-main/</code>) it is removed automatically — you will see the details before anything is pushed.`,
-            [[{ text: '⏪ Undo / Restore commits', callback_data: 'gh_hist' }], [{ text: '📂 Change Repo', callback_data: 'gh_repos_0' }], [{ text: '🔙 Back', callback_data: 'gh_home' }]]);
+            `📂 Repo: <b>${esc(s.repo.full_name)}</b>\n🌿 Branch: <b>${s.repo.branch ? esc(s.repo.branch) : 'default'}</b>\n\n📦 Now send the <b>ZIP file</b> here (as a document, max 20 MB).\n\nIf the ZIP has a wrapper folder (like <code>repo-main/</code>) it is removed automatically — you will see the details before anything is pushed.`,
+            [[{ text: '🌿 Change Branch', callback_data: 'gh_br_0' }], [{ text: '⏪ Undo / Restore commits', callback_data: 'gh_hist' }], [{ text: '📂 Change Repo', callback_data: 'gh_repos_0' }], [{ text: '🔙 Back', callback_data: 'gh_home' }]]);
     }
 
     async function showError(chatId, messageId, e) {
@@ -267,12 +295,13 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
         return show(chatId, messageId, text, kb);
     }
 
-    async function loadRemote(token, fullName) {
+    async function loadRemote(token, fullName, wantBranch) {
         const repo = await gh.getRepo(token, fullName);
         if (repo.archived) throw new Error('This repository is archived (read-only).');
         if (repo.permissions && repo.permissions.push === false) throw new Error('This token has no write access to the repository.');
-        const branch = repo.default_branch;
+        const branch = wantBranch || repo.default_branch;
         const head = await gh.getHead(token, fullName, branch);
+        if (!head && wantBranch) throw new Error(`Branch "${branch}" was not found in ${fullName} (or the token cannot see it). Pick another branch with 🌿 Change Branch.`);
         if (!head) throw new Error(`The repository has no commits on "${branch}" yet. Create the first commit on GitHub (e.g. add a README), then try again.`);
         const remote = await gh.getRemoteTree(token, fullName, head.treeSha);
         return { branch, head, remote };
@@ -308,7 +337,7 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
 
             await show(chatId, statusId, '⏳ Unpacking & comparing with the repository…', []);
             const parsed = await gh.parseZip(zipBuf);
-            const { branch, head, remote } = await loadRemote(acc.token, s.repo.full_name);
+            const { branch, head, remote } = await loadRemote(acc.token, s.repo.full_name, s.repo.branch);
 
             s.analysis = {
                 account: acc.login, zipName: name, zipBytes: zipBuf.length, zipBuf, parsed, branch, head, remote,
@@ -344,7 +373,7 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
             const head = await gh.getHead(acc.token, s.repo.full_name, a.branch);
             if (!head || head.commitSha !== a.head.commitSha) {
                 await show(chatId, messageId, '🔄 The repository changed since the preview — refreshing…', []);
-                const fresh = await loadRemote(acc.token, s.repo.full_name);
+                const fresh = await loadRemote(acc.token, s.repo.full_name, s.repo.branch);
                 a.branch = fresh.branch; a.head = fresh.head; a.remote = fresh.remote;
                 recompute(s);
                 const { text, kb } = renderPreview(s);
@@ -402,7 +431,7 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
         try {
             const repo = await gh.getRepo(acc.token, s.repo.full_name);
             if (repo.archived) throw new Error('This repository is archived (read-only).');
-            const branch = repo.default_branch;
+            const branch = s.repo.branch || repo.default_branch;
             const commits = await gh.listCommits(acc.token, s.repo.full_name, branch, 6);
             if (commits.length < 2) {
                 return show(chatId, messageId, `⏪ <b>${esc(s.repo.full_name)}</b> · <code>${esc(branch)}</code>\n\nOnly ${commits.length} commit(s) on this branch — there is nothing to go back to.`,
@@ -576,13 +605,27 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
             if ((m = data.match(/^gh_repo_(\d+)$/))) {
                 const r = s.repos && s.repos[parseInt(m[1], 10)];
                 if (!r) { await showRepos(chatId, messageId, 0, true); return true; }
-                s.repo = { full_name: r.full_name };
+                s.repo = { full_name: r.full_name, branch: null };
+                s.branches = null;
                 await showRepoReady(chatId, messageId);
+                return true;
+            }
+            if ((m = data.match(/^gh_br_(\d+)$/))) { await showBranches(chatId, messageId, parseInt(m[1], 10)); return true; }
+            if ((m = data.match(/^gh_brs_(\d+)$/))) {
+                const b = s.branches && s.branches[parseInt(m[1], 10)];
+                if (!b) { s.branches = null; await showBranches(chatId, messageId, 0); return true; }
+                s.repo.branch = (b === s.defaultBranch) ? null : b;
+                await showRepoReady(chatId, messageId);
+                return true;
+            }
+            if (data === 'gh_brtype') {
+                s.awaiting = 'branch';
+                await show(chatId, messageId, '✍️ Send the branch name (e.g. <code>hermes</code>).', [[{ text: '🔙 Back', callback_data: 'gh_br_0' }]]);
                 return true;
             }
             if (data === 'gh_repotype') {
                 s.awaiting = 'repo';
-                await show(chatId, messageId, '✍️ Send the repo as <code>owner/name</code> (e.g. <code>apm1432/apiii</code>).', [[{ text: '🔙 Back', callback_data: 'gh_repos_0' }]]);
+                await show(chatId, messageId, '✍️ Send the repo as <code>owner/name</code> (e.g. <code>apm1432/apiii</code>), or <code>owner/name@branch</code> to pick a branch.', [[{ text: '🔙 Back', callback_data: 'gh_repos_0' }]]);
                 return true;
             }
             if (data === 'gh_zip') {
@@ -676,16 +719,39 @@ function createGithubPushFlow({ getBot, store, zipTtlMs } = {}) {
 
         if (s.awaiting === 'repo') {
             const acc = await getActive(chatId);
-            const name = text.replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
+            let name = text.replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '');
+            let typedBranch = null;
+            let bm;
+            if ((bm = name.match(/^([^@\s]+)@(\S+)$/)) || (bm = name.match(/^([^\/\s]+\/[^\/\s]+)\/tree\/(\S+)$/))) { name = bm[1]; typedBranch = bm[2]; }
+            name = name.replace(/\.git$/i, '');
             if (!acc) { s.awaiting = null; return false; }
-            if (!/^[\w.-]+\/[\w.-]+$/.test(name)) { await bot.sendMessage(chatId, '❌ Format must be owner/name, e.g. apm1432/apiii'); return true; }
+            if (!/^[\w.-]+\/[\w.-]+$/.test(name)) { await bot.sendMessage(chatId, '❌ Format must be owner/name or owner/name@branch, e.g. apm1432/apiii@hermes'); return true; }
             try {
                 const repo = await gh.getRepo(acc.token, name);
                 if (repo.permissions && repo.permissions.push === false) throw new Error('This token has no write access to that repository.');
-                s.repo = { full_name: repo.full_name };
+                s.repo = { full_name: repo.full_name, branch: (typedBranch && typedBranch !== repo.default_branch) ? typedBranch : null };
+                s.branches = null;
                 await showRepoReady(chatId, null);
             } catch (e) {
                 await send(chatId, `❌ ${esc(e.message)}`, [[{ text: '🔙 Back', callback_data: 'gh_repos_0' }]]);
+            }
+            return true;
+        }
+
+        if (s.awaiting === 'branch') {
+            const acc = await getActive(chatId);
+            if (!acc || !s.repo) { s.awaiting = null; return false; }
+            const b = text;
+            if (!/^[\w.\-\/]{1,200}$/.test(b) || b.includes('..')) { await bot.sendMessage(chatId, '❌ That is not a valid branch name.'); return true; }
+            try {
+                const head = await gh.getHead(acc.token, s.repo.full_name, b);
+                if (!head) throw new Error(`Branch "${b}" not found in ${s.repo.full_name}.`);
+                const repo = await gh.getRepo(acc.token, s.repo.full_name);
+                s.repo.branch = (b === repo.default_branch) ? null : b;
+                s.awaiting = null;
+                await showRepoReady(chatId, null);
+            } catch (e) {
+                await send(chatId, `❌ ${esc(e.message)}`, [[{ text: '🔙 Back', callback_data: 'gh_br_0' }]]);
             }
             return true;
         }

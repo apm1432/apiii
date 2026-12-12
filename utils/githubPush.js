@@ -113,6 +113,19 @@ async function listRepos(token) {
     return out;
 }
 
+// Branch names of a repo (up to 300), default branch first.
+async function listBranches(token, fullName, defaultBranch) {
+    const out = [];
+    for (let page = 1; page <= 3; page++) {
+        const res = await request(token, 'GET', `/repos/${encPath(fullName)}/branches?per_page=100&page=${page}`);
+        const rows = Array.isArray(res.data) ? res.data : [];
+        for (const b of rows) out.push(b.name);
+        if (rows.length < 100) break;
+    }
+    if (defaultBranch) { const i = out.indexOf(defaultBranch); if (i > 0) { out.splice(i, 1); out.unshift(defaultBranch); } }
+    return out;
+}
+
 async function getRepo(token, fullName) {
     const res = await request(token, 'GET', `/repos/${encPath(fullName)}`);
     return res.data;
@@ -424,7 +437,7 @@ async function restoreToTree({ token, repo, branch, head, treeSha, message }) {
 
 module.exports = {
     MAX_PUSH_FILES,
-    getUser, listRepos, getRepo, getHead, getRemoteTree,
+    getUser, listRepos, getRepo, listBranches, getHead, getRemoteTree,
     parseZip, buildPlan, suggestStrip, pushPlan,
     listCommits, diffTrees, restoreToTree,
     gitBlobSha

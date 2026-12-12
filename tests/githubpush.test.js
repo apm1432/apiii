@@ -96,6 +96,13 @@ const server = http.createServer((req, res) => {
             repo.head = data.sha;
             return send(200, {});
         }
+        if (p === '/repos/me/site/branches') return send(200, [{ name: 'hermes' }, { name: 'main' }]);
+        if (p === '/repos/me/site/git/ref/heads/hermes') return send(200, { object: { sha: repo.head } });
+        if (p === '/repos/me/site/git/refs/heads/hermes' && req.method === 'PATCH') {
+            stats.hermesPatches = (stats.hermesPatches || 0) + 1;
+            repo.head = data.sha;
+            return send(200, {});
+        }
         return send(404, { message: 'Not Found ' + p });
     });
 });
@@ -293,6 +300,19 @@ const zipOf = (files, wrapper) => {
     assert.ok(!flow._sessions.get(1).analysis, 'analysis dropped after the push');
     assert.ok(heldBuf.every(b => b === 0), 'ZIP bytes are zero-filled after the push');
     console.log('ok  telegram flow: token -> repo -> zip -> preview -> toggles -> stale refresh -> confirm -> pushed -> zip wiped');
+
+    // ---- branch selection: push to a non-default branch ("hermes")
+    await press('gh_repos_0'); await press('gh_repo_0');
+    await press('gh_br_0');
+    assert.ok(/hermes/.test(JSON.stringify(last().kb)) && /main.*default/.test(JSON.stringify(last().kb)), 'branch list shown');
+    await press('gh_brs_1');                                     // list is [main(default), hermes]
+    assert.ok(/Branch: <b>hermes<\/b>/.test(last().text), last().text);
+    await flow.handleMessage({ chat: { id: 1 }, message_id: 62, document: { file_id: 'FB', file_name: 'repo-main.zip', file_size: server.zipBuf.length } });
+    assert.ok(/branch <code>hermes<\/code>/.test(last().text), last().text);
+    await press('gh_cancel');
+    await press('gh_br_0'); await press('gh_brs_0');             // back to default
+    assert.ok(/Branch: <b>default<\/b>/.test(last().text));
+    console.log('ok  branch selection: analysis runs on hermes, then back to default');
 
     // ================================================================ 4b) undo / restore
     const externalCommit = name => { const m3 = new Map(currentFiles()); m3.set(name, { sha: putBlob(Buffer.from(name)), mode: '100644' }); repo.head = putCommit(putTree(m3), [repo.head], 'ext ' + name); };
