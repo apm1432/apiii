@@ -46,3 +46,11 @@ server.js (parsers, routes, flush on stop), nginx.conf (body size), public/index
 - Google Sheet URL + Admin PIN: type them in Admin > 🧪 Mock Page > 2️⃣ (saved on the server; **Connection तपासा** checks them), or set the env vars
   `MOCK_CLOUD_URL` / `MOCK_ADMIN_PIN`. Changing them later takes effect immediately (caches are reset), no new upload needed.
 - A newer HTML later: upload it in the same panel. If that file still contains an Apps Script URL / ADMIN_PIN they are moved to the server (and replace the saved ones).
+
+## Update: only site admins can add / delete papers
+- Lock 1 (server, the real one): `POST /api/mock/cloud` `savePaper` / `deletePaper` is refused for every non-admin (admin = `isAdmin` in the User collection, read from the
+  login token - the page / a typed PIN cannot change it). A refused request never reaches the Google Sheet. Tested in `tests/mock.routes.test.js`.
+- Lock 2 (page): for students the Add Paper button, the paper list with the delete buttons and the whole Add Paper window are removed, the page's own add / delete
+  code is switched off, and importing a progress JSON no longer brings papers in. Admins see everything and need no Admin Password.
+- The shim is re-injected every time the saved page is loaded (`injectShim` in utils/mockPage.js), so this change reaches a page that was uploaded earlier - no re-upload needed.
+- Tests: `node tests/mock.test.js` and `node tests/mock.routes.test.js`.

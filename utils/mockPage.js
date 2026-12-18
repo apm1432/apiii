@@ -25,6 +25,14 @@ function scanString(src, i) {
     return -1;
 }
 
+// puts (or replaces) the two shim scripts in an already-transformed page
+function injectShim(page) {
+    let html = page.replace(/<script>\/\*mock-shim:(?:early|late)\*\/[\s\S]*?<\/script>/g, '');
+    html = html.replace(/<head[^>]*>/i, (tag) => tag + '<script>' + EARLY + '</script>');
+    const idx = html.toLowerCase().lastIndexOf('</body>');
+    return html.slice(0, idx) + '<script>' + LATE + '</script>' + html.slice(idx);
+}
+
 function transform(raw) {
     if (typeof raw !== 'string' || raw.length < 500) throw new Error('This does not look like a full HTML page (too short).');
     if (raw.length > MAX_HTML) throw new Error('HTML file is too large (max 12 MB).');
@@ -72,9 +80,7 @@ function transform(raw) {
     if (!report.urlFound) report.warnings.push('No Google Apps Script URL was found in this file (fine if it is already saved in the panel).');
 
     // 3) the two scripts
-    html = html.replace(/<head[^>]*>/i, (tag) => tag + '<script>' + EARLY + '</script>');
-    const idx = html.toLowerCase().lastIndexOf('</body>');
-    html = html.slice(0, idx) + '<script>' + LATE + '</script>' + html.slice(idx);
+    html = injectShim(html);
 
     // safety net: nothing secret may survive
     if (/script\.google\.com\/[A-Za-z0-9_\/.-]*\/s\/[A-Za-z0-9_-]{20,}/.test(html)) throw new Error('A Google Apps Script URL is still present in the page - upload refused.');
@@ -114,7 +120,10 @@ async function getPage() {
     if (pageMem === undefined) {
         const doc = await model().findOne({ key: KEY_PAGE }).lean();
         if (!doc) pageMem = loadBundledDefault();                              // fresh install
-        else pageMem = (doc.value && doc.value.html) ? pack(doc.value) : null;  // saved page, or removed by the admin
+        else if (doc.value && doc.value.html) {                                  // saved page: always carries the CURRENT shim
+            const html = injectShim(doc.value.html);
+            pageMem = pack(Object.assign({}, doc.value, { html, version: crypto.createHash('sha1').update(html).digest('hex').slice(0, 16) }));
+        } else pageMem = null;                                                   // removed by the admin
     }
     return pageMem;
 }
@@ -158,4 +167,4 @@ function getSecret() {
     return secretPromise;
 }
 
-module.exports = { transform, getPage, savePage, removePage, getSettings, saveSettings, getSecret, PLACEHOLDER_URL };
+module.exports = { transform, injectShim, getPage, savePage, removePage, getSettings, saveSettings, getSecret, PLACEHOLDER_URL };

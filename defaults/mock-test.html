@@ -2393,7 +2393,7 @@
           const imported = JSON.parse(ev.target.result);
           if (imported && imported.userState) {
             userState = { ...userState, ...imported.userState };
-            if (Array.isArray(imported.customPapers) && imported.customPapers.length) {
+            if (verifiedAdminPin && Array.isArray(imported.customPapers) && imported.customPapers.length) {   // only admins bring papers in
               customPapers = mergePapers(customPapers, imported.customPapers).filter(
                 p => !BUILTIN_PAPERS.some(bp => bp.id === p.id)
               );

@@ -34,3 +34,9 @@ assert.strictEqual(publicName('Akshay'), 'Akshay');
   assert.strictEqual((await identity({ _id: 'u1', email: 'x@y.z' })).pin, a.pin, 'pin depends on the account only');
   console.log('mock tests ok');
 })();
+
+// a page that was saved earlier (old shim inside) gets the CURRENT shim when it is loaded again, and nothing is injected twice
+const old = t.html.replace(/\/\*mock-shim:late\*\/[\s\S]*?<\/script>/, '/*mock-shim:late*/ var OLD=1;</script>');
+const re = store.injectShim(old);
+assert.ok(!re.includes('var OLD=1') && (re.match(/mock-shim:early/g) || []).length === 1 && (re.match(/mock-shim:late/g) || []).length === 1);
+assert.ok(/ctx\.isAdmin\) css \+= '#btnOpenAddPaper,#addPaperModal/.test(require('../utils/mockShim').LATE), 'students: add / delete paper controls are switched off');

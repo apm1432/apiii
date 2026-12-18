@@ -92,10 +92,21 @@ const LATE = String.raw`/*mock-shim:late*/
     // ---- look & feel: the cloud button only shows the sync status, the old login form is hidden, admin-only things
     var css = '#btnOpenCloud{pointer-events:none}' +
       '#userLoginForm,#userModal .modal-card>p{display:none!important}';
-    if (!ctx.isAdmin) css += '#btnOpenAddPaper{display:none!important}';
+    if (!ctx.isAdmin) css += '#btnOpenAddPaper,#addPaperModal,#customPapersListWrap,[data-del-paper]{display:none!important}';
     if (!ctx.isAdmin && !ctx.peerView) css += 'button[data-view-user]{display:none!important}';
     var st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
   } catch (e) { }
+
+  // ---- only site ADMINS may add / delete papers. Students: controls hidden (above) and the page's own add / delete code is disabled here;
+  //      the server refuses savePaper / deletePaper for non-admins as well, so this is only the first of two locks.
+  if (!ctx.isAdmin) {
+    try {
+      verifiedAdminPin = '';
+      refreshAdminGatesUi = function () { };
+      addPaperFromJsonText = function () { };
+      var ap = document.getElementById('addPaperModal'); if (ap) ap.remove();
+    } catch (e) { }
+  }
 
   // ---- site admins are already verified by the server: no Admin Password needed in the page
   if (ctx.isAdmin) {
