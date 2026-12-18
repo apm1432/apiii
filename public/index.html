@@ -137,6 +137,7 @@
                     <button id="btn-plans" class="btn hidden" style="background-color: #db2777; padding: 5px 10px; font-size: 0.85rem;" onclick="openPlanAdmin()">💰 Plans &amp; Pricing</button>
                     <button id="btn-answer-key" class="btn hidden" style="background-color: #ea580c; padding: 5px 10px; font-size: 0.85rem;" onclick="openAnswerKeyAdmin()">📋 Official Answer Key</button>
                     <button id="btn-add-exam" class="btn hidden" style="background-color: #16a34a; padding: 5px 10px; font-size: 0.85rem;" onclick="openExamImport()">➕ Add New Exam</button>
+                    <button id="btn-mock-admin" class="btn hidden" style="background-color: #7c3aed; padding: 5px 10px; font-size: 0.85rem;" onclick="openMockAdmin()">🧪 Mock Page</button>
                     <button id="btn-subjects" class="btn hidden" style="background-color: #0d9488; padding: 5px 10px; font-size: 0.85rem;" onclick="openSubjectAdmin()">🔗 Subjects</button>
                     <button id="btn-manage-exams" class="btn hidden" style="background-color: #8b5cf6; padding: 5px 10px; font-size: 0.85rem;" onclick="openExamManager()">⚙ Manage Exams</button>
                     <button id="btn-download-paper-dash" class="btn hidden" style="background-color: #0ea5e9; padding: 5px 10px; font-size: 0.85rem;" onclick="openDownloadPaperModal()">📥 Download</button>
@@ -147,6 +148,10 @@
                 </div>
             </header>
             
+            <div id="mock-test-bar" class="hidden" style="margin-bottom: 16px; text-align: center;">
+                <button id="btn-mock-test" class="btn" onclick="MockTest.open()" style="width: 100%; max-width: 560px; padding: 13px 16px; font-size: 1.05rem; font-weight: 700; color: #fff; border: none; border-radius: 12px; background: linear-gradient(135deg, #7c3aed, #2563eb); box-shadow: 0 4px 14px rgba(37,99,235,0.35);">🧪 Mock Test</button>
+            </div>
+
             <div id="dashboard-mode-tabs" style="display: flex; gap: 10px; margin-bottom: 20px; justify-content: center; background: var(--surface-color); padding: 5px; border-radius: 8px;">
                 <button class="btn tab-btn active" id="mode-exam-btn" onclick="switchDashboardMode('exam')" style="flex: 1;">Exam-Wise</button>
                 <button class="btn tab-btn" id="mode-subject-btn" onclick="switchDashboardMode('subject')" style="flex: 1;">Subject-Wise</button>
@@ -358,6 +363,8 @@
     <script src="answerkeyadmin.js?v=5"></script>
     <script src="examimport.js?v=1"></script>
     <script src="planadmin.js?v=1"></script>
+    <script src="mocktest.js?v=1"></script>
+    <script src="mockadmin.js?v=1"></script>
         <!-- AI Live Stream Panel -->
     <button id="ai-fab" class="ai-fab hidden" onclick="toggleAiPanel()" title="AI Fix log">🤖</button>
     <div id="ai-live-panel" class="ai-live-panel" data-size="s">

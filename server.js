@@ -33,6 +33,11 @@ app.use((req, res, next) => {
 // this API, list it in the CORS_ORIGINS environment variable (comma separated). Not set = same behaviour as before (open).
 const corsList = String(process.env.CORS_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean);
 app.use(cors(corsList.length ? { origin: corsList } : undefined));
+// Mock Test: the admin uploads a whole html page, and a student's saved progress can be larger than the 100 kb default
+app.use('/api/admin/mock/page', express.json({ limit: '14mb' }));
+app.use('/api/mock/cloud', express.json({ limit: '6mb' }));
+// Gym tracker API (/gym page + /api/gym/logs) - mounted before the global json parser: it parses its own 2 MB body
+app.use('/api/gym', require('./routes/gym'));
 app.use(express.json({
   verify: (req, res, buf) => {
     req.rawBody = buf;
@@ -70,6 +75,9 @@ app.use((req, res, next) => {
 });
 app.use(express.static('public', { etag: true, lastModified: true }));
 
+// /gym -> plain static page (no DB / templating: almost no CPU or RAM). Revalidated after 5 min.
+app.get('/gym', (req, res) => res.sendFile(require('path').join(__dirname, 'public', 'gym.html'), { maxAge: '5m' }));
+
 // API Routes
 const apiModule = require('./routes/api');
 app.use('/api', apiModule.router);
@@ -79,6 +87,12 @@ app.use('/api/auth', authRoutes);
 
 // Admin: subscription plans & pricing (add / edit price / duration / hide / delete)
 app.use('/api/admin/plans', require('./routes/plans'));
+
+// Mock Test page: admin uploads ONE html page; students open it from the home screen (needs login, uses the site account,
+// the Google Sheet URL stays on the server)
+const mockRoutes = require('./routes/mock');
+app.use('/api/mock', mockRoutes.studentRouter);
+app.use('/api/admin/mock', mockRoutes.adminRouter);
 
 // Admin: official answer key (PDF -> verified answers + page images on Telegram -> questions)
 app.use('/api/admin/answer-key', require('./routes/answerkey'));
@@ -107,6 +121,7 @@ const server = app.listen(PORT, () => {
 async function shutdown(signal) {
   console.log(`${signal} received, shutting down...`);
   try { await stopAdminBot(); } catch (e) {}
+  try { await require('./utils/mockCloud').flushAll(4000); } catch (e) {}
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }
