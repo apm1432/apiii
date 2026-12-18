@@ -33,16 +33,3 @@ server.js (parsers, routes, flush on stop), nginx.conf (body size), public/index
 ## Environment (all optional)
 `MOCK_SECRET` (>=16 chars) keeps the hidden Sheet passwords stable even if the database is replaced - recommended.
 `MOCK_CLOUD_URL`, `MOCK_ADMIN_PIN` are only fallbacks; the panel / uploaded page win.
-
-
-## Update: login-free page bundled by default (defaults/mock-test.html)
-- `defaults/mock-test.html` is the Mock Test page WITHOUT its own login (no name / PIN form, no logout, no login pop-up). The account is always the
-  logged-in site account (the shim fills it in), so every score, answer and leaderboard entry belongs to that user - no separate account.
-- It has **no Sheet URL and no Admin PIN inside** (the embedded Apps Script template only has the placeholder `SET YOUR PIN HERE`, which the server
-  never mistakes for a real PIN, so uploading this file can never overwrite the URL / PIN you saved).
-- Fresh database: the bundled page is used automatically (`utils/mockPage.js` -> `loadBundledDefault()`), the Mock Test button works at once.
-  Admin > 🧪 Mock Page > **HTML फाईल निवडा** > **Page सेव्ह करा** replaces it (stored in the database, wins over the bundled file).
-  "Page काढा" removes it for good (the bundled page does not come back on its own). To go back to the bundled page: upload `defaults/mock-test.html` again.
-- Google Sheet URL + Admin PIN: type them in Admin > 🧪 Mock Page > 2️⃣ (saved on the server; **Connection तपासा** checks them), or set the env vars
-  `MOCK_CLOUD_URL` / `MOCK_ADMIN_PIN`. Changing them later takes effect immediately (caches are reset), no new upload needed.
-- A newer HTML later: upload it in the same panel. If that file still contains an Apps Script URL / ADMIN_PIN they are moved to the server (and replace the saved ones).

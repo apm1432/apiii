@@ -14,14 +14,6 @@ assert.ok(t.html.includes('mock-cloud.invalid') && t.html.includes('mock-shim:ea
 assert.strictEqual(store.transform(t.html).version, t.version, 'uploading the transformed page again changes nothing');
 assert.throws(() => store.transform('<p>short</p>'));
 
-// the page bundled in the project (defaults/mock-test.html): no login form, no secrets, and uploading it never overwrites the saved URL / PIN
-const bundled = require('fs').readFileSync(require('path').join(__dirname, '..', 'defaults', 'mock-test.html'), 'utf8');
-const tb = store.transform(bundled);
-assert.ok(!tb.report.urlFound && !tb.report.pinFound && tb.report.scriptCodeRemoved && tb.report.defaultUrlSet, 'bundled page: nothing to move, template removed');
-assert.strictEqual(tb.cloudUrl, null); assert.strictEqual(tb.adminPin, null);
-assert.ok(!/id="userLoginForm"|id="loginPinInput"|btnDoUserLogin/.test(bundled), 'bundled page has no login form');
-assert.ok(!/AKfycb/.test(tb.html), 'no Sheet URL in the bundled page');
-
 assert.strictEqual(publicName('rah***~3f9a2c1d'), 'rah***');
 assert.strictEqual(publicName('Akshay'), 'Akshay');
 (async () => {

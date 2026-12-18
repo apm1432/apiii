@@ -37,19 +37,6 @@
   </style>
 </head>
 <body class="min-h-screen antialiased pb-16">
-  <!-- Gym login: simple name + 4 digit PIN. Every user sees only his own data. -->
-  <div id="gym-login" style="display:none;position:fixed;inset:0;z-index:99999;background:#1b4332;align-items:center;justify-content:center;padding:16px;font-family:inherit">
-    <div style="background:#fff;border-radius:16px;padding:24px;width:100%;max-width:340px;box-shadow:0 10px 40px rgba(0,0,0,.35)">
-      <div style="font-size:2rem;text-align:center">🏋️</div>
-      <h2 id="gl-title" style="text-align:center;font-weight:800;font-size:1.25rem;color:#1b4332;margin:4px 0 14px">जिम ट्रॅकर लॉगिन</h2>
-      <input id="gl-name" type="text" maxlength="20" autocomplete="username" placeholder="तुमचे नाव" style="width:100%;padding:11px 12px;border:1px solid #cbd5e1;border-radius:10px;margin-bottom:10px;font-size:1rem;box-sizing:border-box">
-      <input id="gl-pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="current-password" placeholder="4 अंकी PIN" style="width:100%;padding:11px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:1rem;letter-spacing:.4em;box-sizing:border-box">
-      <div id="gl-err" style="color:#b91c1c;font-size:.85rem;min-height:1.2em;margin:8px 0"></div>
-      <button id="gl-submit" type="button" style="width:100%;padding:12px;border:0;border-radius:10px;background:#1b4332;color:#fff;font-weight:700;font-size:1rem;cursor:pointer">Login</button>
-      <button id="gl-toggle" type="button" style="width:100%;padding:10px;margin-top:8px;border:0;background:none;color:#1b4332;font-weight:600;cursor:pointer;font-size:.9rem">नवीन खाते बनवा</button>
-      <p style="font-size:.75rem;color:#64748b;text-align:center;margin:6px 0 0">तुमचा डेटा फक्त तुमच्या नाव + PIN ने उघडतो. PIN विसरू नका.</p>
-    </div>
-  </div>
   <!-- Top Header -->
   <header class="bg-[#1b4332] text-white shadow-md">
     <div class="max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-6">
@@ -72,10 +59,6 @@
           <span id="db-status-badge" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-950/60 text-emerald-100 border border-emerald-400/30 font-semibold">
             <span id="db-status-dot" class="w-2 h-2 rounded-full bg-amber-400"></span>
             <span id="db-status-text">Local Storage Mode</span>
-          </span>
-          <span id="gym-user-badge" style="display:none" class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/15 border border-white/15 font-semibold">
-            <span>👤 <span id="gym-user-name"></span></span>
-            <button id="gym-logout" type="button" class="underline text-amber-200">Logout</button>
           </span>
         </div>
       </div>
@@ -2494,28 +2477,13 @@
         .replace(/"/g, '&quot;');
     }
 
-    // ---- gym account (name + 4 digit PIN). Local copies are kept per user, so two people on one phone never mix data.
-    const GYM_TOKEN_KEY = 'gym_auth_token_v1', GYM_NAME_KEY = 'gym_auth_name_v1';
-    const gymAuth = {
-      token: (function () { try { return localStorage.getItem(GYM_TOKEN_KEY) || ''; } catch (e) { return ''; } })(),
-      name: (function () { try { return localStorage.getItem(GYM_NAME_KEY) || ''; } catch (e) { return ''; } })()
-    };
-    const KEY_SUFFIX = gymAuth.name ? '_u_' + encodeURIComponent(gymAuth.name.toLowerCase()) : '';
     const STORAGE_KEYS = {
-      completed: 'gym_posture_completed_v1' + KEY_SUFFIX,
-      logs: 'gym_plate_logs_v1' + KEY_SUFFIX,
-      drafts: 'gym_plate_drafts_v1' + KEY_SUFFIX
+      completed: 'gym_posture_completed_v1',
+      logs: 'gym_plate_logs_v1',
+      drafts: 'gym_plate_drafts_v1'
     };
 
     const API_BASE = '/api/gym/logs';
-    const AUTH_BASE = '/api/gym';
-    function gymHeaders(extra) { return Object.assign({ Authorization: 'Bearer ' + gymAuth.token }, extra || {}); }
-    function gymLogout() {
-      try { localStorage.removeItem(GYM_TOKEN_KEY); localStorage.removeItem(GYM_NAME_KEY); } catch (e) {}
-      location.reload();
-    }
-    // a wrong / expired token = show the login screen again
-    function gymCheck401(res) { if (res && res.status === 401) { gymLogout(); return true; } return false; }
     const CAN_SYNC_API = (function () {
       try {
         const proto = window.location.protocol;
@@ -2680,9 +2648,8 @@
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 6000);
-        const res = await fetch(API_BASE, { method: 'GET', headers: gymHeaders(), signal: controller.signal });
+        const res = await fetch(API_BASE, { method: 'GET', signal: controller.signal });
         clearTimeout(timer);
-        if (gymCheck401(res)) return;
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         if (data && Array.isArray(data.logs)) {
@@ -2714,10 +2681,9 @@
       try {
         const res = await fetch(API_BASE, {
           method: 'POST',
-          headers: gymHeaders({ 'Content-Type': 'application/json' }),
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(logObj)
         });
-        if (gymCheck401(res)) return;
         if (res.ok) {
           const hit = state.logs.find(l => l.id === logObj.id);
           if (hit) delete hit._pendingSync;
@@ -2736,10 +2702,9 @@
       try {
         const res = await fetch(API_BASE, {
           method: 'POST',
-          headers: gymHeaders({ 'Content-Type': 'application/json' }),
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ logs: logsArr })
         });
-        if (gymCheck401(res)) return;
         if (res.ok) {
           logsArr.forEach(item => {
             const hit = state.logs.find(l => l.id === item.id);
@@ -2755,8 +2720,7 @@
     async function deleteLogFromMongo(logId) {
       if (!CAN_SYNC_API) return;
       try {
-        const res = await fetch(`${API_BASE}?id=${encodeURIComponent(logId)}`, { method: 'DELETE', headers: gymHeaders() });
-        if (gymCheck401(res)) return;
+        const res = await fetch(`${API_BASE}?id=${encodeURIComponent(logId)}`, { method: 'DELETE' });
         if (res.ok) {
           state.dbStatus = 'connected';
           updateDbStatusUI();
@@ -3955,52 +3919,9 @@
       if (e.key === 'Escape') closeEquipmentModal();
     });
 
-    // ---- login screen
-    (function setupGymLogin() {
-      const box = document.getElementById('gym-login');
-      const nameEl = document.getElementById('gl-name'), pinEl = document.getElementById('gl-pin');
-      const errEl = document.getElementById('gl-err'), btn = document.getElementById('gl-submit');
-      const tgl = document.getElementById('gl-toggle'), title = document.getElementById('gl-title');
-      let registerMode = false, busy = false;
-      pinEl.addEventListener('input', () => { pinEl.value = pinEl.value.replace(/\D/g, '').slice(0, 4); });
-      function paint() {
-        title.textContent = registerMode ? 'नवीन खाते बनवा' : 'जिम ट्रॅकर लॉगिन';
-        btn.textContent = registerMode ? 'खाते बनवा' : 'Login';
-        tgl.textContent = registerMode ? 'आधीच खाते आहे? Login' : 'नवीन खाते बनवा';
-        errEl.textContent = '';
-      }
-      tgl.onclick = () => { registerMode = !registerMode; paint(); };
-      async function submit() {
-        if (busy) return;
-        const name = nameEl.value.trim(), pin = pinEl.value;
-        if (name.length < 2) { errEl.textContent = 'नाव लिहा (किमान 2 अक्षरे).'; return; }
-        if (!/^\d{4}$/.test(pin)) { errEl.textContent = 'PIN बरोबर 4 अंकी असावा.'; return; }
-        busy = true; btn.disabled = true; errEl.textContent = '';
-        try {
-          const r = await fetch(AUTH_BASE + (registerMode ? '/register' : '/login'), {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, pin })
-          });
-          const j = await r.json().catch(() => ({}));
-          if (!r.ok || !j.token) { errEl.textContent = j.error || 'काहीतरी चुकले. पुन्हा प्रयत्न करा.'; return; }
-          try { localStorage.setItem(GYM_TOKEN_KEY, j.token); localStorage.setItem(GYM_NAME_KEY, j.name || name); } catch (e) {}
-          location.reload();
-        } catch (e) { errEl.textContent = 'Server शी connect होत नाही.'; }
-        finally { busy = false; btn.disabled = false; }
-      }
-      btn.onclick = submit;
-      [nameEl, pinEl].forEach(el => el.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); }));
-      paint();
-      if (CAN_SYNC_API && !gymAuth.token) { box.style.display = 'flex'; setTimeout(() => nameEl.focus(), 50); }
-      if (gymAuth.token) {
-        document.getElementById('gym-user-name').textContent = gymAuth.name;
-        document.getElementById('gym-user-badge').style.display = 'inline-flex';
-        document.getElementById('gym-logout').onclick = gymLogout;
-      }
-    })();
-
     updateTimerUI();
     renderApp();
-    if (CAN_SYNC_API && gymAuth.token) {
+    if (CAN_SYNC_API) {
       fetchLogsFromMongo(false);
     }
   </script>

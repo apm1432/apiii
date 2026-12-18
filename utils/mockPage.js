@@ -5,8 +5,6 @@
 //  - nothing from here is ever served as a normal static file: only GET /api/mock/page (login + Authorization header needed)
 const crypto = require('crypto');
 const zlib = require('zlib');
-const fs = require('fs');
-const path = require('path');
 const { EARLY, LATE } = require('./mockShim');
 
 const PLACEHOLDER_URL = 'https://mock-cloud.invalid/exec';   // .invalid never resolves; the shim sends such calls to our server
@@ -99,22 +97,10 @@ function pack(v) {
     const buf = Buffer.from(v.html, 'utf8');
     return { meta: { name: v.name, title: v.title, version: v.version, size: buf.length, updatedAt: v.updatedAt, updatedBy: v.updatedBy }, buf, gz: zlib.gzipSync(buf, { level: 6 }) };
 }
-// The page that ships inside the project (defaults/mock-test.html). It is used ONLY on a fresh database (no page was ever saved or removed):
-// the Mock Test button works right after the first deploy. As soon as the admin uploads a page it is stored in the database and wins;
-// "Page काढा" keeps the database record, so the bundled page does not come back by itself.
-function loadBundledDefault() {
-    try {
-        const file = path.join(__dirname, '..', 'defaults', 'mock-test.html');
-        if (!fs.existsSync(file)) return null;
-        const t = transform(fs.readFileSync(file, 'utf8'));
-        return pack({ name: 'mock-test.html (bundled default)', html: t.html, version: t.version, title: t.title, updatedAt: fs.statSync(file).mtime.toISOString(), updatedBy: 'bundled default' });
-    } catch (e) { console.error('mock default page:', e.message); return null; }
-}
 async function getPage() {
     if (pageMem === undefined) {
-        const doc = await model().findOne({ key: KEY_PAGE }).lean();
-        if (!doc) pageMem = loadBundledDefault();                              // fresh install
-        else pageMem = (doc.value && doc.value.html) ? pack(doc.value) : null;  // saved page, or removed by the admin
+        const v = await dbGet(KEY_PAGE);
+        pageMem = (v && v.html) ? pack(v) : null;
     }
     return pageMem;
 }
