@@ -8,7 +8,7 @@
     async function api(path, body) {
         const headers = { Authorization: 'Bearer ' + localStorage.getItem('jwtToken') };
         if (key) headers['X-GH-Unlock'] = key;
-        const opt = { headers };
+        const opt = { headers, method: body === null ? 'DELETE' : 'GET' };
         if (body) {
             opt.method = 'POST';
             if (body instanceof FormData) opt.body = body;
@@ -23,20 +23,81 @@
     const say = (t, sel = '#gh-msg') => { const e = $(sel); if (e) e.textContent = t; };
     const run = fn => async ev => {
         const b = ev && ev.currentTarget; if (b) b.disabled = true;
+        if (b) b.classList.add('busy');
         say('⏳ थांबा…');
-        try { say(''); await fn(); } catch (e) { say('❌ ' + e.message); }
-        if (b) b.disabled = false;
+        try { await fn(); if ($('#gh-msg') && $('#gh-msg').textContent === '⏳ थांबा…') say(''); } catch (e) { say('❌ ' + e.message); }
+        if (b) { b.disabled = false; b.classList.remove('busy'); }
     };
     const on = (sel, fn, type = 'onclick') => { $(sel)[type] = run(fn); };
     const view = html => { $('#gh-body').innerHTML = html + '<p id="gh-msg" style="white-space:pre-wrap"></p>'; };
 
+    const CSS = `#ghp{position:fixed;inset:0;z-index:9999;overflow:auto;background:var(--bg-color,#0f172a);color:var(--text-primary,#e2e8f0);padding:12px 12px 80px;line-height:1.5}
+#ghp>div{max-width:720px;margin:auto}#ghp *{box-sizing:border-box}#ghp h3{font-size:1rem;margin:20px 0 6px}
+#ghp input:not([type=checkbox]),#ghp select{font:inherit;padding:9px;border-radius:6px;border:1px solid #64748b;background:transparent;color:inherit;max-width:100%}#ghp option{color:#000}
+#ghp .btn{width:auto;min-height:40px;margin:4px 4px 4px 0;padding:8px 14px;cursor:pointer;transition:transform .08s}
+#ghp .btn:active{transform:scale(.95);filter:brightness(1.3)}#ghp .btn:disabled{opacity:.6;cursor:wait}
+#ghp .busy::after{content:'';display:inline-block;width:12px;height:12px;margin-left:8px;border:2px solid;border-right-color:transparent;border-radius:50%;animation:ghs .7s linear infinite}@keyframes ghs{to{transform:rotate(1turn)}}
+#ghp label{display:block;padding:5px 0;overflow-wrap:anywhere}#ghp progress{width:100%;height:12px;accent-color:#22c55e}
+#ghp pre{overflow:auto}#ghp .drop{border:2px dashed #64748b;border-radius:8px;padding:14px;text-align:center}
+#gh-msg{position:fixed;left:0;right:0;bottom:0;margin:0;padding:10px 16px;background:#1e293b;color:#fff;white-space:pre-wrap}#gh-msg:empty{display:none}`;
+    let picks = [];
+    const bar = (name, done, total, note) => `<div>${esc(name)} <small>${esc(note)}</small><progress max="${total || 1}" value="${done}"></progress></div>`;
+    const result = r => r.ok ? `<p>✅ ${esc(r.repo)} ${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">commit बघा</a>` : esc(r.info)}</p>` : `<p>❌ ${esc(r.repo)}: ${esc(r.error)}</p>`;
+    // polls live per-repo progress while a push/revert runs
+    async function watch(sel, job) {
+        let live = true;
+        const poll = async () => {
+            try { const { progress } = await api('/progress'); if (live && $(sel)) $(sel).innerHTML = Object.entries(progress).map(([r, p]) => bar(r, p.phase === 'done' ? p.total : p.done, p.total, `${p.phase} ${p.done}/${p.total}`)).join(''); } catch (e) {}
+            if (live) setTimeout(poll, 1000);
+        };
+        const work = job(); poll();
+        try { return await work; } finally { live = false; if ($(sel)) $(sel).innerHTML = ''; }
+    }
+    const send = fd => new Promise((ok, no) => {
+        const x = new XMLHttpRequest();
+        x.open('POST', '/api/admin/github/upload');
+        x.setRequestHeader('Authorization', 'Bearer ' + localStorage.getItem('jwtToken'));
+        x.setRequestHeader('X-GH-Unlock', key);
+        x.upload.onprogress = e => say(`⬆️ Upload ${Math.round(e.loaded / e.total * 100)}%`);
+        x.onload = () => { let d = {}; try { d = JSON.parse(x.responseText); } catch (e) {} d.success ? ok(d) : no(new Error(d.message || 'Upload failed')); };
+        x.onerror = () => no(new Error('Network error'));
+        x.send(fd);
+    });
+
+    async function pushes() {
+        const { pushes: list } = await api('/pushes');
+        view(`<button class="btn" id="gh-back">← मागे</button><h3>शेवटचे ${list.length} push</h3>
+          <p>एका push मधले सर्व किंवा काही repos निवडून revert करा.</p><div id="gh-prog"></div><div id="gh-res"></div>`
+          + (list.map((p, i) => `<div class="gh-p"><h3>${i + 1}. 📦 ${esc(p.source || p.message)}</h3><small>${esc(p.message)}, ${esc(new Date(p.at).toLocaleString())}</small>
+            ${p.items.map(x => x.status === 'ok' ? `<label><input type="checkbox" class="gh-rr" value="${esc(x.repo)}" checked> ${esc(x.repo)} (${x.files} files)</label>` : `<div>${esc(x.repo)}: ${esc(x.status)}</div>`).join('')}
+            <button class="btn gh-one" data-i="${i}">↩️ निवडलेले repos revert</button>${i ? `<button class="btn gh-last" data-i="${i}">⏪ शेवटचे ${i + 1} push पूर्ण revert</button>` : ''}</div>`).join('') || '<p>अजून push नाही. Push केल्यावर इथे दिसेल.</p>'));
+        on('#gh-back', home);
+        const revert = body => run(async () => {
+            const d = await api('/revert', body);
+            const show = d.results.map(r => `${r.ok ? '✅' : '❌'} ${r.repo}: ${r.ok ? r.info : r.error}`).join('\n');
+            if (!d.results.some(r => r.ok)) { $('#gh-res').innerHTML = d.results.map(result).join(''); return; }
+            if (!confirm(`Revert करायचे?\n${show}`)) return;
+            const out = await watch('#gh-prog', () => api('/revert', { ...body, confirm: true }));
+            await pushes();
+            $('#gh-res').innerHTML = out.results.map(result).join('');
+            $('#gh-res').scrollIntoView();
+        });
+        $$('.gh-one').forEach(btn => {
+            btn.onclick = ev => revert({ ids: [list[btn.dataset.i].id], repos: [...btn.parentNode.querySelectorAll('.gh-rr:checked')].map(c => c.value) })(ev);
+        });
+        $$('.gh-last').forEach(btn => {
+            btn.onclick = revert({ ids: list.slice(0, Number(btn.dataset.i) + 1).map(p => p.id) });
+        });
+    }
+
     window.openGithubPanel = function () {
         if (!box) {
             box = document.createElement('div');
-            box.style.cssText = 'position:fixed;inset:0;z-index:9999;overflow:auto;background:var(--bg-color,#0f172a);color:var(--text-primary,#e2e8f0);padding:16px';
+            box.id = 'ghp';
+            document.head.appendChild(Object.assign(document.createElement('style'), { textContent: CSS }));
             box.innerHTML = '<div style="max-width:720px;margin:auto"><button class="btn" id="gh-x">✕ Close</button><h2>🛠 Manage · GitHub Push</h2><div id="gh-body"></div></div>';
             document.body.appendChild(box);
-            $('#gh-x').onclick = () => { key = null; up = null; box.style.display = 'none'; };
+            $('#gh-x').onclick = () => { if (key) api('/upload', null).catch(() => {}); picks = []; key = null; up = null; box.style.display = 'none'; };
         }
         box.style.display = 'block';
         lockScreen();
@@ -49,12 +110,13 @@
 
     async function home() {
         const { accounts } = await api('/accounts');
-        view(`<p>👤 <select id="gh-acc">${accounts.map(a => `<option>${esc(a)}</option>`).join('')}</select>
-          <button class="btn" id="gh-add">➕ Add account</button></p>
+        picks = []; up = null;
+        view(`<button class="btn" id="gh-log">⏪ Push history / Revert</button><h3>1. Account</h3><p><select id="gh-acc">${accounts.map(a => `<option>${esc(a)}</option>`).join('')}</select>
+          <button class="btn" id="gh-add">➕ Add account</button></p><h3>2. Repo निवडा (एक किंवा अनेक)</h3>
           <p><label><input type="checkbox" id="gh-all"> Select all repos</label> · <input id="gh-find" placeholder="repo शोधा"></p>
           <div id="gh-repos" style="max-height:200px;overflow:auto;border:1px solid #64748b;padding:8px"></div>
           <p id="gh-br"></p>
-          <p>📦 एक ZIP, किंवा direct files: <input type="file" id="gh-files" multiple></p><div id="gh-list"></div>`);
+          <h3>3. Files</h3><div class="drop" id="gh-drop">एक ZIP, किंवा अनेक files इथे drop करा<br><input type="file" id="gh-files" multiple></div><div id="gh-list"></div>`);
         const loadRepos = async () => {
             info = null; $('#gh-br').innerHTML = ''; $('#gh-all').checked = false;
             const a = $('#gh-acc').value;
@@ -70,13 +132,19 @@
             on('#gh-save', async () => { await api('/accounts', { token: $('#gh-tok').value }); await home(); });
             on('#gh-back', home);
         });
-        on('#gh-files', async () => {
+        const add = async list => {
+            for (const f of list) picks = picks.filter(p => p.name !== f.name).concat(f);
+            $('#gh-files').value = '';
+            if (!picks.length) return;
             const fd = new FormData();
-            [...$('#gh-files').files].forEach(f => fd.append('files', f));
-            say('⬆️ Uploading…');
-            up = await api('/upload', fd);
-            say(''); files();
-        }, 'onchange');
+            picks.forEach(f => fd.append('files', f));
+            up = await send(fd);
+            say(`✅ ${picks.length} file(s) तयार`); files();
+        };
+        on('#gh-files', () => add([...$('#gh-files').files]), 'onchange');
+        $('#gh-drop').ondragover = e => e.preventDefault();
+        $('#gh-drop').ondrop = e => { e.preventDefault(); const list = [...e.dataTransfer.files]; run(() => add(list))(); };
+        on('#gh-log', pushes);
         await loadRepos();
     }
 
@@ -111,8 +179,9 @@
           ${up.isZip ? '' : '<p><small>एकच file अनेक folders मध्ये: wapi, utils (comma वापरा)</small></p>'}
           ${up.wrapper ? '<p>📁 Wrapper folder: <select id="gh-wrap"><option value="auto">Auto</option><option value="remove">Remove</option><option value="keep">Keep</option></select></p>' : ''}
           ${up.isZip ? '<p><label><input type="checkbox" id="gh-del"> 🗑 ZIP मध्ये नसलेल्या files delete करा</label></p>' : ''}
-          <button class="btn" id="gh-prev">👁 Preview</button><div id="gh-out"></div>`;
+          <h3>4. तपासा आणि push करा</h3><button class="btn" id="gh-prev">👁 Preview (अजून push होत नाही)</button><button class="btn" id="gh-clear">🗑 Files काढा</button><div id="gh-out"></div>`;
         on('#gh-prev', preview);
+        on('#gh-clear', async () => { await api('/upload', null); picks = []; up = null; $('#gh-list').innerHTML = ''; });
     }
 
     // paths -> "tree" text
@@ -141,7 +210,7 @@
             `<h4>${esc(r.repo)} (${esc(r.branch)})</h4><pre style="overflow:auto">${esc(tree(r) || 'बदल नाही')}</pre><small>⏭ same: ${r.unchanged}${r.tooMany ? ' · ⛔ खूप files' : ''}</small>
              ${r.conflicts.map(c => `<div>⚠️ skip: ${esc(c)}</div>`).join('')}
              ${r.lookalikes.map(l => `<div>⚠️ ${esc(l.path)} नवीन आहे; त्याच नावाची: ${esc(l.similar.join(', '))}</div>`).join('')}`).join('')
-            + (count ? '<p><input id="gh-cm" placeholder="Commit message" style="width:100%"></p><button class="btn" id="gh-push">✅ Confirm & Push</button>' : '');
+            + (count ? '<p><input id="gh-cm" placeholder="Commit message" style="width:100%"></p><button class="btn" id="gh-push">✅ Confirm & Push</button><div id="gh-prog"></div>' : '');
         if (!count) return;
         on('#gh-push', async () => {
             const dels = d.repos.reduce((n, r) => n + (r.deleted ? r.deleted.length : 0), 0);
@@ -149,9 +218,11 @@
             if (!confirm(`या repos वर push करायचे?\n${names}`)) return;
             if (dels && !confirm(`⚠️ ${dels} files DELETE होतील. नक्की?`)) return;
             say('🚀 Pushing…');
-            const { results } = await api('/push', { planId: d.planId, message: $('#gh-cm').value, confirmDelete: dels > 0 });
-            up = null;
-            $('#gh-list').innerHTML = results.map(r => r.ok ? `<p>✅ <a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.repo)}</a></p>` : `<p>❌ ${esc(r.repo)}: ${esc(r.error)}</p>`).join('');
+            const { results } = await watch('#gh-prog', () => api('/push', { planId: d.planId, message: $('#gh-cm').value, confirmDelete: dels > 0 }));
+            up = null; picks = [];
+            $('#gh-list').innerHTML = results.map(result).join('') + '<p>Server वरच्या ZIP/files delete झाल्या.</p><button class="btn" id="gh-new">➕ पुढचा push करा</button>';
+            // same repos stay ticked; only the files are reset
+            on('#gh-new', async () => { $('#gh-list').innerHTML = ''; await picked(info && info.branch); say('✅ नवीन ZIP/files निवडा'); $('#gh-drop').scrollIntoView(); });
             $('#gh-files').value = ''; say('');
         });
     }

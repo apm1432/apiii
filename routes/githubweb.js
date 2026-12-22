@@ -9,13 +9,14 @@ const axios = require('axios');
 const rateLimit = require('express-rate-limit');
 const { authMiddleware } = require('../middleware/auth');
 const User = require('../models/User');
+const PushLog = require('../models/PushLog');
 const gh = require('../utils/githubPush');
 const { mongoStore } = require('../utils/githubPushBot');
 
 const router = express.Router();
 const store = mongoStore();
 const TTL = 20 * 60 * 1000, UNLOCK_TTL = 15 * 60 * 1000, MAX_UP = 50 * 1024 * 1024;
-const unlocks = new Map(), fails = new Map(), jobs = new Map();   // jobs: userId -> uploaded files + plans
+const unlocks = new Map(), fails = new Map(), jobs = new Map(), progress = new Map(), busy = new Set();   // jobs: userId -> uploaded files + plans
 
 function notify(text) {
     const t = String(process.env.TELEGRAM_BOT_TOKENS || '').split(',')[0].replace(/['"\s]/g, ''), chat = String(process.env.ADMIN_TG_ID || '').replace(/['"\s]/g, '').split(',')[0];
@@ -37,7 +38,7 @@ function drop(uid) {
     jobs.delete(uid);
 }
 
-router.use(rateLimit({ windowMs: 5 * 60 * 1000, limit: 120, message: { success: false, message: 'Too many requests. Wait 5 minutes.' } }));
+router.use(rateLimit({ windowMs: 5 * 60 * 1000, limit: 120, skip: r => r.path === '/progress', message: { success: false, message: 'Too many requests. Wait 5 minutes.' } }));
 router.use(authMiddleware);
 router.use(async (req, res, next) => {
     const u = await User.findById(req.user.id).select('isAdmin email password');
@@ -103,6 +104,20 @@ router.get('/repo', wrap(async req => {
     return { branch: x.branch, branches: await gh.listBranches(token, repo, info.default_branch), dirs: [...x.remote.dirs], files: [...x.remote.files.keys()] };
 }));
 
+router.get('/progress', wrap(async req => ({ progress: progress.get(req.uid) || {} })));
+router.delete('/upload', wrap(async req => { drop(req.uid); return {}; }));
+
+// one push/revert at a time per admin
+const exclusive = fn => async req => {
+    if (busy.has(req.uid)) throw bad('A push or revert is already running.');
+    busy.add(req.uid);
+    try { return await fn(req); } finally { busy.delete(req.uid); }
+};
+async function parallel(list, fn) {           // 3 repos at the same time
+    let i = 0;
+    await Promise.all([0, 1, 2].map(async () => { while (i < list.length) { const n = i++; await fn(list[n], n); } }));
+}
+
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_UP, files: 100, fields: 2, fieldSize: 100000 } }).array('files', 100);
 router.post('/upload', (req, res, next) => {
     if (Number(req.get('content-length') || 0) > MAX_UP + 1024 * 1024) return res.status(413).json({ success: false, message: 'Max 50 MB.' });
@@ -123,7 +138,8 @@ router.post('/upload', (req, res, next) => {
             return { segs: [name], size: d.length, exec: false, sha: gh.gitBlobSha(d), isText: !!d.length && !d.includes(0) && buffer.isUtf8(d), entry: { getData: () => d } };
         });
     }
-    const job = { files, wrapper, isZip, buffers: list.map(f => f.buffer), plans: null, timer: setTimeout(() => drop(req.uid), TTL) };
+    const source = list.length === 1 ? Buffer.from(list[0].originalname, 'latin1').toString('utf8') : `${list.length} files`;
+    const job = { source, files, wrapper, isZip, buffers: list.map(f => f.buffer), plans: null, timer: setTimeout(() => drop(req.uid), TTL) };
     job.timer.unref();
     jobs.set(req.uid, job);
     return { isZip, wrapper, files: files.map((f, i) => ({ id: i, path: f.segs.join('/'), size: f.size })) };
@@ -140,7 +156,7 @@ router.post('/preview', wrap(async req => {
     const b = req.body || {}, job = jobs.get(req.uid);
     if (!job) throw bad('Upload expired. Choose the files again.');
     const { token, login } = await account(b.account);
-    if (!Array.isArray(b.targets) || !b.targets.length || b.targets.length > 30) throw bad('Select 1 to 30 repos.');
+    if (!Array.isArray(b.targets) || !b.targets.length || b.targets.length > 100) throw bad('Select 1 to 100 repos.');
     if (!Array.isArray(b.items) || !b.items.length) throw bad('Tick at least one file.');
     const plans = [], out = [];
     for (const t of b.targets) {
@@ -178,30 +194,91 @@ router.post('/preview', wrap(async req => {
     return { planId: job.plans.id, repos: out };
 }));
 
-router.post('/push', wrap(async req => {
+router.post('/push', wrap(exclusive(async req => {
     const b = req.body || {}, job = jobs.get(req.uid);
     if (!job || !job.plans || job.plans.id !== b.planId) throw bad('Preview expired. Preview again.');
-    const { account: login, list } = job.plans;
-    job.plans = null;                                  // one preview = one push (blocks double clicks)
+    const { account: login, list: all } = job.plans;
+    if (all.some(p => p.plan.deleted.length) && b.confirmDelete !== true) throw bad('Confirm the deletion first.');
+    job.plans = null;                                  // one preview = one push
     const { token } = await account(login);
-    if (list.some(p => p.plan.deleted.length) && b.confirmDelete !== true) throw bad('Confirm the deletion first.');
+    const list = all.filter(p => p.plan.pushCount && !p.plan.tooMany);
+    const message = String(b.message || '').trim().slice(0, 500) || 'Update via web panel';
+    const names = p => [...p.plan.added, ...p.plan.changed].map(x => x.path).concat(p.plan.deleted.map(d => 'DELETED ' + d));
+    // saved BEFORE pushing, so a crash still leaves a record
+    const log = await PushLog.create({ userId: req.uid, account: login, source: job.source, message, items: list.map(p => ({ repo: p.repo, branch: p.branch, status: 'pending', beforeTree: p.head.treeSha, files: names(p) })) });
+    const state = Object.fromEntries(list.map(p => [p.repo, { phase: 'waiting', done: 0, total: p.plan.pushCount }]));
+    progress.set(req.uid, state);
     clearTimeout(job.timer);
     const results = [];
     try {
-        for (const p of list) {
-            if (!p.plan.pushCount || p.plan.tooMany) continue;
+        await parallel(list, async (p, i) => {
+            let set;
             try {
                 const head = await gh.getHead(token, p.repo, p.branch);
                 if (!head || head.commitSha !== p.head.commitSha) throw new Error('Repo changed since preview. Preview again.');
-                const r = await gh.pushPlan({ token, repo: p.repo, branch: p.branch, head, plan: p.plan, message: String(b.message || '').trim().slice(0, 500) || `Update ${p.plan.pushCount} file(s) via web panel` });
+                const r = await gh.pushPlan({ token, repo: p.repo, branch: p.branch, head, plan: p.plan, message, onProgress: x => Object.assign(state[p.repo], x) });
+                state[p.repo].phase = 'done';
                 results.push({ repo: p.repo, ok: true, url: r.url });
-                const names = [...p.plan.added, ...p.plan.changed].map(f => f.path).concat(p.plan.deleted.map(d => 'DELETED ' + d));
-                notify(`🚀 Web push by ${req.admin.email}\n${p.repo} (${p.branch})\n${r.url}\n${names.slice(0, 30).join('\n')}${names.length > 30 ? '\n…' : ''}`);
-            } catch (e) { results.push({ repo: p.repo, ok: false, error: e.message }); }
-        }
-    } finally { drop(req.uid); }
+                set = { status: 'ok', url: r.url, afterTree: r.treeSha };
+                notify(`🚀 Web push by ${req.admin.email}\n${p.repo} (${p.branch})\n${r.url}`);
+            } catch (e) {
+                state[p.repo].phase = 'failed';
+                results.push({ repo: p.repo, ok: false, error: e.message });
+                set = { status: 'failed', error: e.message };
+            }
+            await PushLog.updateOne({ _id: log._id }, { $set: Object.fromEntries(Object.entries(set).map(([k, v]) => [`items.${i}.${k}`, v])) })
+                .catch(e => console.error('[githubweb] log', e.message));
+        });
+    } finally { if (jobs.get(req.uid) === job) drop(req.uid); }   // wipes ZIP/files from memory
     return { results };
-}));
+})));
+
+// ---- last 8 pushes (from DB) and revert across all repos ----
+const recent = uid => PushLog.find({ userId: uid, 'items.status': 'ok' }).sort({ createdAt: -1 }).limit(8);
+router.get('/pushes', wrap(async req => ({
+    pushes: (await recent(req.uid)).map(l => ({ id: String(l._id), at: l.createdAt, source: l.source, message: l.message,
+        items: l.items.map(i => ({ repo: i.repo, status: i.status, url: i.url, files: i.files.length })) }))
+})));
+// body: { ids:[push ids], repos:[names] (optional = all), confirm }
+router.post('/revert', wrap(exclusive(async req => {
+    const b = req.body || {}, ids = Array.isArray(b.ids) ? b.ids.map(String) : [];
+    const logs = (await recent(req.uid)).filter(l => ids.includes(String(l._id)));   // newest first
+    if (!ids.length || logs.length !== ids.length) throw bad('History changed. Open it again.');
+    const only = Array.isArray(b.repos) ? new Set(b.repos.map(String)) : null;
+    const groups = new Map();
+    for (const log of logs) for (const it of log.items) {
+        if (it.status !== 'ok' || (only && !only.has(it.repo))) continue;
+        const k = [log.account, it.repo, it.branch].join(' ');
+        if (!groups.has(k)) groups.set(k, { account: log.account, repo: it.repo, branch: it.branch, list: [] });
+        groups.get(k).list.push(it);
+    }
+    if (!groups.size) throw bad('Select at least one repo.');
+    const state = {}, results = [];
+    if (b.confirm === true) progress.set(req.uid, state);
+    await parallel([...groups.values()], async g => {
+        const s = state[g.repo] = { phase: 'commit', done: 0, total: 1 };
+        try {
+            const { token } = await account(g.account);
+            const head = await gh.getHead(token, g.repo, g.branch);
+            if (!head) throw new Error('Branch not found.');
+            const files = async sha => (await gh.getRemoteTree(token, g.repo, sha)).files;
+            const steps = [];
+            for (const it of g.list) steps.push({ paths: it.files.map(p => p.replace(/^DELETED /, '')), before: await files(it.beforeTree), after: await files(it.afterTree) });
+            const plan = gh.planRevert(await files(head.treeSha), steps);
+            if (plan.conflicts.length) throw new Error(`Changed later, revert the newer push first: ${plan.conflicts.slice(0, 5).join(', ')}`);
+            if (b.confirm !== true) return results.push({ repo: g.repo, ok: true, info: `${plan.entries.length} file(s) revert होतील` });
+            const r = plan.entries.length ? await gh.commitEntries({ token, repo: g.repo, branch: g.branch, head, entries: plan.entries, message: 'Revert push via web panel' }) : {};
+            for (const it of g.list) { it.status = 'reverted'; it.revertUrl = r.url; it.revertedAt = new Date(); }
+            s.phase = 'done'; s.done = 1;
+            results.push({ repo: g.repo, ok: true, url: r.url, info: 'आधीच जुन्या स्थितीत' });
+        } catch (e) { s.phase = 'failed'; results.push({ repo: g.repo, ok: false, error: e.message }); }
+    });
+    if (b.confirm === true) {
+        for (const log of logs) await log.save();
+        notify(`⏪ ${req.admin.email} reverted\n${results.map(r => `${r.ok ? '✅' : '❌'} ${r.repo}`).join('\n')}`);
+    }
+    return { results };
+})));
 
 router.get('/history', wrap(async req => {
     const { token } = await account(req.query.account), repo = repoName(req.query.repo);

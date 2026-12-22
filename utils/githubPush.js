@@ -387,7 +387,7 @@ async function pushPlan({ token, repo, branch, head, plan, message, onProgress }
         if (e.status === 422) throw new Error('The branch changed on GitHub while uploading (someone pushed). Nothing was changed - send the ZIP again.');
         throw e;
     }
-    return { commitSha: commit.data.sha, url: `https://github.com/${repo}/commit/${commit.data.sha}`, files: total };
+    return { commitSha: commit.data.sha, treeSha: currentTree, url: `https://github.com/${repo}/commit/${commit.data.sha}`, files: total };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -435,7 +435,30 @@ async function restoreToTree({ token, repo, branch, head, treeSha, message }) {
     return { commitSha: commit.data.sha, url: `https://github.com/${repo}/commit/${commit.data.sha}` };
 }
 
+// Undo only the files of the chosen pushes. steps = newest first: [{ paths, before, after }] (tree file maps)
+function planRevert(current, steps) {
+    const now = new Map(current), changes = new Map(), conflicts = new Set();
+    const same = (x, y) => (x && x.sha) === (y && y.sha) && (x && x.mode) === (y && y.mode);
+    for (const { paths, before, after } of steps) for (const p of paths) {
+        const b = before.get(p), c = now.get(p);
+        if (same(c, b)) continue;
+        if (!same(c, after.get(p))) { conflicts.add(p); continue; }   // edited later: do not overwrite
+        if (b) now.set(p, b); else now.delete(p);
+        changes.set(p, b ? { path: p, mode: b.mode, type: 'blob', sha: b.sha } : { path: p, mode: '100644', type: 'blob', sha: null });
+    }
+    return { entries: [...changes.values()], conflicts: [...conflicts] };
+}
+async function commitEntries({ token, repo, branch, head, entries, message }) {
+    let treeSha = head.treeSha;
+    for (let i = 0; i < entries.length; i += TREE_CHUNK_FILES) {
+        const res = await request(token, 'POST', `/repos/${encPath(repo)}/git/trees`, { base_tree: treeSha, tree: entries.slice(i, i + TREE_CHUNK_FILES) });
+        treeSha = res.data.sha;
+    }
+    return restoreToTree({ token, repo, branch, head, treeSha, message });
+}
+
 module.exports = {
+    planRevert, commitEntries,
     MAX_PUSH_FILES,
     getUser, listRepos, getRepo, listBranches, getHead, getRemoteTree,
     parseZip, buildPlan, suggestStrip, pushPlan,
