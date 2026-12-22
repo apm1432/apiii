@@ -53,4 +53,4 @@ RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
 EXPOSE 8000
 
-CMD ["/bin/bash", "start.sh"]
+CMD ["python3", "tgmongo.py", "run", "/bin/bash", "start.sh"]
