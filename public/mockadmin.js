@@ -52,13 +52,13 @@
             '</div>' +
             // ---- 2) connection
             '<div style="border:1px solid rgba(128,128,128,.3);border-radius:10px;padding:12px;margin-bottom:12px">' +
-            '<div style="font-weight:700;margin-bottom:6px">2️⃣ Google Sheet जोडणी (फक्त server वर, students ला दिसत नाही)</div>' +
+            '<div style="font-weight:700;margin-bottom:6px">2️⃣ डेटा MongoDB मध्ये (Sheet URL फक्त जुना डेटा आणण्यासाठी)</div>' +
             '<label style="font-size:.82rem">Apps Script Web App URL</label>' +
             '<input type="password" id="mk-url" autocomplete="off" placeholder="' + hintUrl + '" style="width:100%;padding:8px;margin:4px 0 8px;box-sizing:border-box">' +
             '<label style="font-size:.82rem">Admin PIN (Apps Script मधील ADMIN_PIN) ' + (s.adminPinSet ? '<b style="color:#047857">✓ सेट आहे</b>' : '<b style="color:#b45309">सेट नाही</b>') + '</label>' +
             '<input type="password" id="mk-pin" autocomplete="off" placeholder="' + (s.adminPinSet ? 'बदलण्यासाठी नवीन टाका' : 'उदा. 2026') + '" style="width:100%;padding:8px;margin:4px 0 8px;box-sizing:border-box">' +
             '<div style="font-size:.78rem;opacity:.7;margin-bottom:8px">Page upload केल्यावर हे दोन्ही फाईलमधून आपोआप भरले जातात - फक्त बदलायचे असेल तेव्हाच इथे टाका.</div>' +
-            '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="mk-conn-save">💾 सेव्ह</button><button class="btn" id="mk-test">🔌 Connection तपासा</button></div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="mk-conn-save">💾 सेव्ह</button><button class="btn" id="mk-test">📥 तपासा / Sheet मधून डेटा आणा</button></div>' +
             '<div id="mk-conn-msg" style="display:none;margin-top:10px;padding:8px 10px;border-radius:8px;font-size:.84rem"></div></div>' +
             // ---- 3) switches
             '<div style="border:1px solid rgba(128,128,128,.3);border-radius:10px;padding:12px">' +
@@ -118,9 +118,9 @@
             st = r; draw(); say('#mk-conn-msg', '✅ सेव्ह झाले (फक्त server वर).', 'ok');
         };
         q('#mk-test').onclick = async () => {
-            say('#mk-conn-msg', '⏳ Google Sheet शी जोडत आहे...');
+            say('#mk-conn-msg', '⏳ तपासत आहे...');
             const r = await api('POST', '/api/admin/mock/test');
-            if (r.success && r.ok) say('#mk-conn-msg', '✅ जोडणी चालू आहे - ' + r.result.papers + ' पेपर्स, ' + r.result.leaderboardRows + ' leaderboard नोंदी (' + r.result.ms + ' ms).', 'ok');
+            if (r.success && r.ok) say('#mk-conn-msg', '✅ MongoDB मध्ये ' + r.result.papers + ' पेपर्स, ' + r.result.leaderboardRows + ' leaderboard नोंदी (' + r.result.ms + ' ms).', 'ok');
             else say('#mk-conn-msg', '❌ ' + esc(r.message || 'Failed'), 'err');
         };
         const saveOpts = async () => {

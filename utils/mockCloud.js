@@ -1,18 +1,14 @@
 // utils/mockCloud.js
-// Server side of the Mock Test page's "Google Sheet" storage.
-//  - the real Apps Script URL and Admin PIN stay HERE (never sent to a browser)
-//  - every student is mapped to ONE hidden Sheet account derived from the SITE account (the student never types a name / PIN)
-//  - fast: papers + leaderboard are cached in memory, a student's saved state is cached, saves are queued per student
-//    (the newest state wins) and never more than a few calls run against Apps Script at once
+// Server side of the Mock Test page's storage.
+//  - papers, progress and leaderboard live in MongoDB (models/MockPaper.js, models/MockState.js)
+//  - the old Google Sheet (if its URL is saved) is only read, to copy the old data once
+//  - every student is mapped to ONE hidden account derived from the SITE account (the student never types a name / PIN)
 const crypto = require('crypto');
 const zlib = require('zlib');
 const axios = require('axios');
 const store = require('./mockPage');
 
 const NAME_SUFFIX_RE = /~[0-9a-f]{8}$/;
-const BOOT_TTL = 45 * 1000;                 // papers + leaderboard are re-read from the Sheet at most this often
-const BOOT_STALE_OK = 10 * 60 * 1000;       // an older copy is still shown at once while a fresh one loads in the background
-const STATE_TTL = 10 * 60 * 1000;
 const MAX_STATE_CHARS = 3 * 1024 * 1024;
 
 // ------------------------------------------------------------------ identity
@@ -61,153 +57,215 @@ async function scriptCall(method, { query, body } = {}) {
     });
 }
 
-// ------------------------------------------------------------------ papers + leaderboard (shared by everybody)
-const boot = { raw: null, at: 0, promise: null, pub: null };
+// ------------------------------------------------------------------ storage (MongoDB). The Sheet is only READ, to copy old data once.
+const Paper = require('../models/MockPaper');
+const State = require('../models/MockState');
+const AppSetting = require('../models/AppSetting');
+const IMPORT_KEY = 'mock.imported';
 
-function refreshBoot() {
-    if (!boot.promise) {
-        boot.promise = scriptCall('GET', { query: 'action=bootstrap' }).then((r) => {
+let pub = null;                  // cached papers + leaderboard answer, cleared after every write
+let version = 0;                 // a write that happens while the answer is being built must not be cached over
+const dirty = () => { pub = null; version++; };
+
+const hasSheet = async () => !!(await store.getSettings()).cloudUrl;
+
+// ---- Google Sheet = secondary backup. MongoDB is used first; the Sheet only when MongoDB fails.
+const mongoose = require('mongoose');
+function db(work) {
+    if (mongoose.connection.readyState !== 1) return Promise.reject(new Error('MongoDB disconnected'));
+    let t;
+    return Promise.race([work(), new Promise((_, no) => { t = setTimeout(() => no(new Error('MongoDB timeout')), 6000); })]).finally(() => clearTimeout(t));
+}
+async function orSheet(main, backup) {
+    try { return await db(main); }
+    catch (e) { if (!(await hasSheet())) throw e; console.warn('mock: using Sheet backup -', e.message); return backup(); }
+}
+async function post(body) {
+    const r = await scriptCall('POST', { body });
+    if (!r.json || !r.json.ok) throw new Error((r.json && r.json.error) || 'Sheet अयशस्वी.');
+    return r.json;
+}
+const sheetAuth = (ident) => post({ action: 'auth', displayName: ident.apiName, pin: ident.pin });
+async function sheetSave(ident, userState, summary) {
+    await sheetAuth(ident);                       // creates the Sheet account if it is new
+    await post({ action: 'saveProgress', userKey: ident.userKey, pin: ident.pin, userState, summary });
+}
+// background copies: one at a time (light on the server), only the newest one per key is kept
+const queue = new Map();
+let copying = null;
+function backup(key, job) {
+    queue.set(key, job);
+    if (!copying) copying = (async () => {
+        while (queue.size) {
+            const [k, j] = queue.entries().next().value; queue.delete(k);
+            try { if (await hasSheet()) await j(); } catch (e) { console.warn('mock backup', k, e.message); }
+        }
+        copying = null;
+    })();
+}
+async function sheetPaper(body) {
+    const { adminPin } = await store.getSettings();
+    if (!adminPin) throw new Error('Admin PIN सेट नाही.');
+    return post(Object.assign({ adminPin }, body));
+}
+// saves made while MongoDB was down: written to it when it is back
+const pending = new Map();
+mongoose.connection.on('reconnected', flushPending);
+mongoose.connection.on('connected', flushPending);
+async function flushPending() {
+    for (const [userKey, set] of pending) {
+        try { await State.updateOne({ userKey }, { $set: set }, { upsert: true }); pending.delete(userKey); dirty(); }
+        catch (e) { console.warn('mock pending:', e.message); }
+    }
+}
+
+// saved state of one account from the old Sheet. {} = the Sheet has no such account. Throws if the Sheet cannot be read.
+async function sheetState(userKey) {
+    const r = await scriptCall('GET', { query: 'action=viewUser&userKey=' + encodeURIComponent(userKey) });
+    if (r.json && r.json.ok) return r.json.userState || {};
+    if (r.json && /सापडला नाही/.test(String(r.json.error))) return {};
+    throw new Error((r.json && r.json.error) || 'Sheet मधून progress वाचता आला नाही.');
+}
+
+// state from MongoDB; the first time it is copied from the Sheet. Never returns an empty state just because the Sheet failed.
+async function loadState(userKey, displayName) {
+    const doc = await State.findOne({ userKey }).lean();
+    if (doc && doc.state !== null) return { created: false, userState: JSON.parse(doc.state) };
+    const old = (await hasSheet()) ? await sheetState(userKey) : {};
+    await State.updateOne({ userKey }, { $setOnInsert: { displayName } }, { upsert: true });
+    await State.updateOne({ userKey, state: null }, { $set: { state: JSON.stringify(old) } });
+    return { created: !doc && !Object.keys(old).length, userState: old };
+}
+
+// copies papers + leaderboard from the Sheet. Existing MongoDB records are never overwritten.
+let importing = null;
+function importFromSheet() {
+    if (!importing) {
+        importing = (async () => {
+            const r = await scriptCall('GET', { query: 'action=bootstrap' });
             if (!r.json || !r.json.ok || !Array.isArray(r.json.leaderboard)) throw new Error((r.json && r.json.error) || 'Apps Script जुन्या Version वर आहे - नवीन Version Deploy करा.');
-            boot.raw = r.json; boot.at = Date.now(); boot.pub = null;
-        }).finally(() => { boot.promise = null; });
+            for (const p of r.json.customPapers || []) {
+                await Paper.updateOne({ paperId: p.id }, { $setOnInsert: { json: JSON.stringify(p) } }, { upsert: true });
+            }
+            const byUser = new Map();
+            for (const row of r.json.leaderboard) {
+                if (!byUser.has(row.userKey)) byUser.set(row.userKey, []);
+                byUser.get(row.userKey).push(row);
+            }
+            for (const [userKey, rows] of byUser) {
+                await State.updateOne({ userKey }, { $setOnInsert: { displayName: rows[0].displayName, rows } }, { upsert: true });
+            }
+            await AppSetting.updateOne({ key: IMPORT_KEY }, { $set: { value: new Date().toISOString() } }, { upsert: true });
+            dirty();
+            // students' saved answers: copied in the background (whoever is missed is copied when they open the page)
+            (async () => {
+                for (const [userKey, rows] of byUser) {
+                    try { await loadState(userKey, rows[0].displayName); }
+                    catch (e) { console.warn('mock import', userKey, e.message); }
+                }
+                console.log('mock import: progress copy finished');
+            })();
+        })().finally(() => { importing = null; });
     }
-    return boot.promise;
+    return importing;
 }
 
-function publicBoot() {
-    if (!boot.pub) {
-        const raw = boot.raw;
-        const body = {
-            ok: true,
-            customPapers: raw.customPapers || [],
-            leaderboard: (raw.leaderboard || []).map((r) => Object.assign({}, r, { displayName: publicName(r.displayName) })),
-            serverTime: new Date().toISOString()
-        };
-        const text = JSON.stringify(body);
-        boot.pub = { text, gz: zlib.gzipSync(Buffer.from(text, 'utf8'), { level: 5 }), etag: '"b' + crypto.createHash('sha1').update(text.replace(/"serverTime":"[^"]*"/, '')).digest('hex').slice(0, 16) + '"' };
-    }
-    return boot.pub;
+async function ensureImported() {
+    if (await AppSetting.findOne({ key: IMPORT_KEY }).lean()) return;
+    if (await hasSheet()) await importFromSheet();
 }
 
+function pack(customPapers, leaderboard) {
+    const body = { ok: true, customPapers, leaderboard: leaderboard.map((r) => Object.assign({}, r, { displayName: publicName(r.displayName) })), serverTime: new Date().toISOString() };
+    const text = JSON.stringify(body);
+    return { text, gz: zlib.gzipSync(Buffer.from(text, 'utf8'), { level: 5 }), etag: '"b' + crypto.createHash('sha1').update(text.replace(/"serverTime":"[^"]*"/, '')).digest('hex').slice(0, 16) + '"' };
+}
+let sheetCopy = null;            // the Sheet is read at most once a minute while MongoDB is down
 async function getBootstrap() {
-    const age = Date.now() - boot.at;
-    if (boot.raw && age < BOOT_TTL) return publicBoot();
-    if (boot.raw && age < BOOT_STALE_OK) { refreshBoot().catch((e) => console.warn('mock bootstrap refresh:', e.message)); return publicBoot(); }
-    await refreshBoot();
-    return publicBoot();
+    return orSheet(mongoBootstrap, async () => {
+        if (!sheetCopy || Date.now() - sheetCopy.at > 60000) {
+            const r = await scriptCall('GET', { query: 'action=bootstrap' });
+            if (!r.json || !r.json.ok) throw new Error('Sheet वाचता आली नाही.');
+            sheetCopy = { at: Date.now(), answer: pack(r.json.customPapers || [], r.json.leaderboard || []) };
+        }
+        return sheetCopy.answer;
+    });
+}
+async function mongoBootstrap() {
+    if (pub) return pub;
+    await ensureImported();
+    const v = version;
+    const [papers, users] = await Promise.all([
+        Paper.find().sort({ createdAt: 1 }).lean(),
+        State.find().select('rows').lean()
+    ]);
+    const answer = pack(papers.map((p) => JSON.parse(p.json)), users.flatMap((u) => u.rows || []));
+    if (v === version) pub = answer;
+    return answer;
 }
 
-// after a save the cached leaderboard is patched the same way the Apps Script does it (no extra Sheet read needed)
-function patchLeaderboard(ident, summary) {
-    if (!boot.raw) return;
+function leaderboardRows(ident, summary) {
     const now = new Date().toISOString();
-    const rows = (boot.raw.leaderboard || []).filter((r) => r.userKey !== ident.userKey);
-    (summary || []).forEach((r) => {
-        const right = Number(r.right || 0), wrong = Number(r.wrong || 0), tukka = Number(r.tukka || 0), skip = Number(r.skip || 0), recall = Number(r.recall || 0);
-        const attempted = right + wrong + tukka;
-        if (attempted === 0 && skip === 0 && recall === 0) return;
-        rows.push({
-            userKey: ident.userKey, displayName: ident.apiName, paperId: String(r.id || ''), paperTitle: String(r.title || r.id || ''),
-            total: Number(r.total || 0), right, wrong, tukka, skip, net: Number(r.net || 0),
-            accuracy: attempted > 0 ? (((right + tukka) / attempted) * 100).toFixed(1) : '0.0', recall, updatedAt: now,
-            timerNet: (r.timerNet !== undefined && r.timerNet !== null && r.timerNet !== '') ? String(r.timerNet) : ''
-        });
+    return summary.filter((r) => r.right + r.wrong + r.tukka + r.skip + r.recall !== 0).map((r) => {
+        const attempted = r.right + r.wrong + r.tukka;
+        return {
+            userKey: ident.userKey, displayName: ident.apiName, paperId: r.id, paperTitle: r.title || r.id,
+            total: r.total, right: r.right, wrong: r.wrong, tukka: r.tukka, skip: r.skip, net: Number(r.net || 0),
+            accuracy: attempted > 0 ? (((r.right + r.tukka) / attempted) * 100).toFixed(1) : '0.0', recall: r.recall, updatedAt: now,
+            timerNet: r.timerNet
+        };
     });
-    boot.raw.leaderboard = rows; boot.pub = null;
 }
 
 // ------------------------------------------------------------------ one student's saved state
-const states = new Map();        // userKey -> { state, at }
-const lastHash = new Map();      // userKey -> hash of the last state that reached the Sheet
-const authFlights = new Map();
-
-function remember(key, state) {
-    states.delete(key); states.set(key, { state, at: Date.now() });
-    if (states.size > 2000) states.delete(states.keys().next().value);
+function auth(ident) {
+    return orSheet(() => loadState(ident.userKey, ident.apiName), async () => {
+        if (pending.has(ident.userKey)) return { created: false, userState: JSON.parse(pending.get(ident.userKey).state) };
+        const a = await sheetAuth(ident);
+        return { created: !!a.created, userState: a.userState || {} };
+    });
 }
 
-async function auth(ident) {
-    const c = states.get(ident.userKey);
-    if (c && Date.now() - c.at < STATE_TTL) return { created: false, userState: c.state };
-    if (authFlights.has(ident.userKey)) return authFlights.get(ident.userKey);
-    const p = (async () => {
-        const r = await scriptCall('POST', { body: { action: 'auth', displayName: ident.apiName, pin: ident.pin } });
-        if (!r.json || !r.json.ok) throw new Error((r.json && r.json.error) || 'Login अयशस्वी.');
-        const st = r.json.userState || {};
-        remember(ident.userKey, st);
-        return { created: !!r.json.created, userState: st };
-    })().finally(() => authFlights.delete(ident.userKey));
-    authFlights.set(ident.userKey, p);
-    return p;
-}
-
-// warm-up while the student is still on the home screen: the Mock Test then opens without waiting for the Sheet
+// warm-up while the student is still on the home screen
 function warm(ident) {
-    getBootstrap().catch(() => { });
-    auth(ident).catch(() => { });
+    getBootstrap().catch((e) => console.warn('mock warm:', e.message));
+    auth(ident).catch((e) => console.warn('mock warm:', e.message));
 }
 
-// ---- saving: per student only the NEWEST state is written; waiters are answered when it reached the Sheet
-const saves = new Map();   // userKey -> { running, pending: { ident, state, summary, waiters } }
-
-async function writeWithRetry(ident, state, summary) {
-    let last;
-    for (let i = 0; i < 3; i++) {
-        try {
-            const r = await scriptCall('POST', { body: { action: 'saveProgress', userKey: ident.userKey, pin: ident.pin, userState: state, summary } });
-            if (r.json && r.json.ok) return { ok: true, savedAt: r.json.savedAt };
-            last = (r.json && r.json.error) || 'Save अयशस्वी.';
-            if (/PIN|अनधिकृत/.test(last)) break;       // retrying will not help
-        } catch (e) { last = e.message; }
-        await new Promise((res) => setTimeout(res, 800 * (i + 1)));
-    }
-    return { ok: false, error: last || 'Save अयशस्वी.' };
-}
-
-async function pump(key) {
-    const s = saves.get(key);
-    s.running = true;
-    while (s.pending) {
-        const job = s.pending; s.pending = null;
-        const text = JSON.stringify(job.state);
-        const hash = crypto.createHash('sha1').update(text).digest('hex');
-        let result;
-        if (lastHash.get(key) === hash) result = { ok: true, savedAt: new Date().toISOString(), unchanged: true };
-        else {
-            result = await writeWithRetry(job.ident, job.state, job.summary);
-            if (result.ok) lastHash.set(key, hash);
-        }
-        job.waiters.forEach((w) => w(result));
-    }
-    s.running = false;
-    saves.delete(key);
-}
+const saves = new Set();         // saves still running (waited for on redeploy)
 
 function saveProgress(ident, userState, summary) {
     if (!userState || typeof userState !== 'object' || Array.isArray(userState)) return Promise.resolve({ ok: false, error: 'Invalid data.' });
-    if (JSON.stringify(userState).length > MAX_STATE_CHARS) return Promise.resolve({ ok: false, error: 'Progress data खूप मोठा आहे.' });
-    const clean = Array.isArray(summary) ? summary.slice(0, 500).map((r) => ({
+    const text = JSON.stringify(userState);
+    if (text.length > MAX_STATE_CHARS) return Promise.resolve({ ok: false, error: 'Progress data खूप मोठा आहे.' });
+    const set = { state: text, displayName: ident.apiName };
+    let clean;
+    if (Array.isArray(summary)) set.rows = leaderboardRows(ident, clean = summary.slice(0, 500).map((r) => ({
         id: String(r && r.id || '').slice(0, 120), title: String(r && r.title || '').slice(0, 200),
         total: Number(r && r.total || 0), right: Number(r && r.right || 0), wrong: Number(r && r.wrong || 0), tukka: Number(r && r.tukka || 0),
         skip: Number(r && r.skip || 0), net: String(r && r.net != null ? r.net : '0.00').slice(0, 20), recall: Number(r && r.recall || 0),
         timerNet: (r && r.timerNet !== undefined && r.timerNet !== null) ? String(r.timerNet).slice(0, 20) : ''
-    })) : null;
-    remember(ident.userKey, userState);            // write-through: the next page load already sees it
-    if (clean) patchLeaderboard(ident, clean);
-    return new Promise((resolve) => {
-        let s = saves.get(ident.userKey);
-        if (!s) { s = { running: false, pending: null }; saves.set(ident.userKey, s); }
-        const waiters = s.pending ? s.pending.waiters : [];
-        waiters.push(resolve);
-        s.pending = { ident, state: userState, summary: clean, waiters };
-        if (!s.running) pump(ident.userKey).catch((e) => { console.error('mock save pump:', e); });
+    })));
+    const job = orSheet(async () => {
+        await loadState(ident.userKey, ident.apiName);       // old Sheet progress must be copied before anything replaces it
+        await State.updateOne({ userKey: ident.userKey }, { $set: set });
+        pending.delete(ident.userKey);
+        dirty();
+        backup(ident.userKey, () => sheetSave(ident, userState, clean));
+        return { ok: true, savedAt: new Date().toISOString() };
+    }, async () => {
+        await sheetSave(ident, userState, clean);
+        pending.set(ident.userKey, set);
+        return { ok: true, savedAt: new Date().toISOString() };
     });
+    saves.add(job);
+    job.catch(() => { }).finally(() => saves.delete(job));
+    return job;
 }
 
-// on redeploy: give queued saves a few seconds to finish
+// on redeploy: give running saves a few seconds to finish
 async function flushAll(maxMs = 5000) {
-    const t0 = Date.now();
-    while (saves.size && Date.now() - t0 < maxMs) await new Promise((r) => setTimeout(r, 100));
+    await Promise.race([Promise.allSettled([...saves]).then(() => copying), new Promise((r) => setTimeout(r, maxMs).unref())]);
 }
 
 // ------------------------------------------------------------------ admin: papers
@@ -220,31 +278,27 @@ function checkPaper(p) {
 }
 async function savePaper(paper) {
     const err = checkPaper(paper); if (err) return { ok: false, error: err };
-    const st = await store.getSettings();
-    if (!st.adminPin) return { ok: false, error: 'Admin PIN सेट नाही (Admin → 🧪 Mock Page मध्ये टाका).' };
-    const r = await scriptCall('POST', { body: { action: 'savePaper', adminPin: st.adminPin, paper } });
-    if (!r.json || !r.json.ok) return { ok: false, error: (r.json && r.json.error) || 'Save अयशस्वी.' };
-    if (boot.raw) {                                 // show it at once, without another Sheet read
-        const list = (boot.raw.customPapers || []).filter((x) => x.id !== paper.id); list.push(paper);
-        boot.raw.customPapers = list; boot.pub = null;
-    }
-    return { ok: true, savedAt: r.json.savedAt };
+    await db(async () => { await ensureImported(); await Paper.updateOne({ paperId: paper.id }, { $set: { json: JSON.stringify(paper) } }, { upsert: true }); });
+    dirty();
+    backup('paper:' + paper.id, () => sheetPaper({ action: 'savePaper', paper }));
+    return { ok: true, savedAt: new Date().toISOString() };
 }
 async function deletePaper(paperId) {
     if (!paperId) return { ok: true };              // the page only "tests" the PIN with an empty id
-    const st = await store.getSettings();
-    if (!st.adminPin) return { ok: false, error: 'Admin PIN सेट नाही (Admin → 🧪 Mock Page मध्ये टाका).' };
-    const r = await scriptCall('POST', { body: { action: 'deletePaper', adminPin: st.adminPin, paperId: String(paperId).slice(0, 100) } });
-    if (!r.json || !r.json.ok) return { ok: false, error: (r.json && r.json.error) || 'Delete अयशस्वी.' };
-    if (boot.raw) { boot.raw.customPapers = (boot.raw.customPapers || []).filter((x) => x.id !== paperId); boot.pub = null; }
-    return { ok: true, savedAt: r.json.savedAt };
+    const id = String(paperId).slice(0, 100);
+    await db(async () => { await ensureImported(); await Paper.deleteOne({ paperId: id }); });
+    dirty();
+    backup('paper:' + id, () => sheetPaper({ action: 'deletePaper', paperId: id }));
+    return { ok: true, savedAt: new Date().toISOString() };
 }
 
 // admin (or students, if allowed): somebody's solved paper, read only
 async function viewUser(userKey) {
-    const r = await scriptCall('GET', { query: 'action=viewUser&userKey=' + encodeURIComponent(String(userKey || '').slice(0, 60)) });
-    if (r.json && r.json.ok) r.json.displayName = publicName(r.json.displayName);
-    return r.json;
+    const key = String(userKey || '').slice(0, 60);
+    const doc = await State.findOne({ userKey: key }).lean();
+    if (!doc) return { ok: false, error: 'युझर सापडला नाही.' };
+    const { userState } = await loadState(key, doc.displayName);
+    return { ok: true, userKey: key, displayName: publicName(doc.displayName), userState };
 }
 
 // ------------------------------------------------------------------ bring the OLD name + PIN progress into the site account
@@ -269,13 +323,13 @@ async function legacyImport(ident, name, pin) {
     return { ok: true, userState: a.json.userState || {} };
 }
 
-// ------------------------------------------------------------------ admin: connection test + reset
+// ------------------------------------------------------------------ admin: database check (+ copy from the Sheet, safe to repeat)
 async function testConnection() {
     const t0 = Date.now();
-    boot.at = 0; boot.pub = null;
-    await refreshBoot();
-    return { papers: (boot.raw.customPapers || []).length, leaderboardRows: (boot.raw.leaderboard || []).length, ms: Date.now() - t0 };
+    if (await hasSheet()) await importFromSheet();
+    dirty();
+    return { papers: await Paper.countDocuments(), leaderboardRows: JSON.parse((await getBootstrap()).text).leaderboard.length, ms: Date.now() - t0 };
 }
-function resetCaches() { boot.raw = null; boot.at = 0; boot.pub = null; states.clear(); lastHash.clear(); }
+function resetCaches() { dirty(); }
 
-module.exports = { identity, maskName, publicName, getBootstrap, auth, warm, saveProgress, savePaper, deletePaper, viewUser, legacyImport, testConnection, resetCaches, flushAll, patchLeaderboard };
+module.exports = { identity, maskName, publicName, getBootstrap, auth, warm, saveProgress, savePaper, deletePaper, viewUser, legacyImport, testConnection, resetCaches, flushAll };

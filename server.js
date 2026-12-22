@@ -51,8 +51,33 @@ const razorpay = new Razorpay({
 });
 
 // Database Connection
-mongoose.connect(process.env.MONGO_URI)
+// keeps trying until MongoDB connects, and reconnects if the connection stays broken
+const connectDB = () => mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 15000 });
+const connectWithRetry = () => connectDB().catch(err => {
+    console.error('❌ MongoDB Connection Error (retry in 10s):', err.message);
+    return new Promise(r => setTimeout(r, 10000)).then(connectWithRetry);
+});
+let dbFails = 0, dbChecking = false, dbStarted = false;
+setInterval(async () => {
+    if (!dbStarted || dbChecking) return;
+    dbChecking = true;
+    try {
+        await Promise.race([mongoose.connection.db.admin().ping(), new Promise((_, no) => setTimeout(() => no(new Error('ping timeout')), 8000).unref())]);
+        dbFails = 0;
+    } catch (e) {
+        console.warn('MongoDB ping failed:', e.message);
+        if (++dbFails >= 4) {
+            dbFails = 0;
+            console.warn('Restarting the MongoDB connection...');
+            try { await mongoose.disconnect(); } catch (x) {}
+            await connectWithRetry();
+        }
+    } finally { dbChecking = false; }
+}, 30000).unref();
+
+connectWithRetry()
 .then(() => {
+    dbStarted = true;
     console.log('✅ MongoDB Connected Successfully!');
     // first start after the plans feature: create the two old plans (₹50 / ₹100) so nothing changes for students
     require('./utils/payments').seedDefaultPlans();
@@ -63,8 +88,7 @@ mongoose.connect(process.env.MONGO_URI)
     if(apiModule.preloadHierarchy) {
         apiModule.preloadHierarchy();
     }
-})
-.catch(err => console.error('❌ MongoDB Connection Error:', err));
+});
 
 // Serve Static Frontend UI
 // Static files: scripts / styles are versioned (?v=NN), so the phone may keep them for 30 days (repeat visits load instantly,

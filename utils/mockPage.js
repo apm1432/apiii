@@ -8,6 +8,7 @@ const zlib = require('zlib');
 const fs = require('fs');
 const path = require('path');
 const { EARLY, LATE } = require('./mockShim');
+const EXTRAS = require('./mockExtras');
 
 const PLACEHOLDER_URL = 'https://mock-cloud.invalid/exec';   // .invalid never resolves; the shim sends such calls to our server
 const MAX_HTML = 12 * 1024 * 1024;
@@ -27,10 +28,10 @@ function scanString(src, i) {
 
 // puts (or replaces) the two shim scripts in an already-transformed page
 function injectShim(page) {
-    let html = page.replace(/<script>\/\*mock-shim:(?:early|late)\*\/[\s\S]*?<\/script>/g, '');
+    let html = page.replace(/<script>\/\*mock-shim:(?:early|late|extras)\*\/[\s\S]*?<\/script>/g, '');
     html = html.replace(/<head[^>]*>/i, (tag) => tag + '<script>' + EARLY + '</script>');
     const idx = html.toLowerCase().lastIndexOf('</body>');
-    return html.slice(0, idx) + '<script>' + LATE + '</script>' + html.slice(idx);
+    return html.slice(0, idx) + '<script>' + LATE + '</script><script>' + EXTRAS + '</script>' + html.slice(idx);
 }
 
 function transform(raw) {
@@ -41,7 +42,7 @@ function transform(raw) {
     let cloudUrl = null, adminPin = null;
 
     // a page that was uploaded before already contains our two scripts -> take them out, they are added again below
-    html = html.replace(/<script>\/\*mock-shim:(?:early|late)\*\/[\s\S]*?<\/script>/g, '');
+    html = html.replace(/<script>\/\*mock-shim:(?:early|late|extras)\*\/[\s\S]*?<\/script>/g, '');
 
     if (!/<head[^>]*>/i.test(html) || !/<\/body>/i.test(html)) throw new Error('The page needs a <head> and a </body> tag.');
 

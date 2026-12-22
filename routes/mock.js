@@ -27,10 +27,21 @@ const adminLimiter = perUser(60, 60 * 1000, 'Too many requests. Please slow down
 const paidNow = (u) => !!(u.isAdmin || (u.isSubscribed && u.subscriptionExpiry && new Date() <= new Date(u.subscriptionExpiry)));
 const fail = (res, status, message, extra) => res.status(status).json(Object.assign({ success: false, ok: false, error: message, message }, extra || {}));
 
+// last known account, used when MongoDB is temporarily down
+const userCache = new Map();
+async function findUser(id) {
+    try {
+        if (require('mongoose').connection.readyState === 0 && userCache.has(id)) return userCache.get(id);
+        const u = await User.findById(id).select('email isAdmin isSubscribed subscriptionExpiry').lean();
+        if (u) { userCache.set(id, u); if (userCache.size > 5000) userCache.delete(userCache.keys().next().value); } else userCache.delete(id);
+        return u;
+    } catch (e) { if (userCache.has(id)) return userCache.get(id); throw e; }
+}
+
 // loads the account and applies the admin's switches ("enabled", "only paid users")
 async function student(req, res, next) {
     try {
-        const u = await User.findById(req.user.id).select('email isAdmin isSubscribed subscriptionExpiry').lean();
+        const u = await findUser(req.user.id);
         if (!u) return fail(res, 401, 'User not found');
         const st = await store.getSettings();
         req.dbUser = u; req.mockSettings = st;
@@ -57,7 +68,7 @@ function sendBuffered(req, res, { buf, gz, etag, type }) {
 // ------------------------------------------------------------------ student: is there a Mock Test for me?
 studentRouter.get('/info', authMiddleware, meLimiter, async (req, res) => {
     try {
-        const u = await User.findById(req.user.id).select('isAdmin isSubscribed subscriptionExpiry').lean();
+        const u = await findUser(req.user.id);
         if (!u) return fail(res, 401, 'User not found');
         const [page, st] = await Promise.all([store.getPage(), store.getSettings()]);
         res.set('Cache-Control', 'no-store');
@@ -66,7 +77,7 @@ studentRouter.get('/info', authMiddleware, meLimiter, async (req, res) => {
             allowed: !!u.isAdmin || !st.requirePaid || paidNow(u), requirePaid: !!st.requirePaid,
             version: page ? page.meta.version : null, title: page ? (page.meta.title || 'Mock Test') : null
         });
-    } catch (e) { fail(res, 500, 'Server Error'); }
+    } catch (e) { console.error('mock:', e); fail(res, 500, 'Server Error'); }
 });
 
 // who am I inside the Mock Test page (cheap, no Google call) + start warming the caches
@@ -105,7 +116,7 @@ studentRouter.get('/cloud', headerTokenOnly, authMiddleware, cloudLimiter, stude
         res.json({ ok: false, error: 'Unknown action.' });
     } catch (e) {
         console.error('mock cloud GET:', e.message);
-        res.json({ ok: false, error: e.code === 'NO_CLOUD' ? e.message : 'Google Sheet शी जोडता आले नाही. थोड्या वेळाने पुन्हा प्रयत्न करा.' });
+        res.json({ ok: false, error: 'डेटा वाचता आला नाही. थोड्या वेळाने पुन्हा प्रयत्न करा.' });
     }
 });
 
@@ -135,7 +146,7 @@ studentRouter.post('/cloud', headerTokenOnly, authMiddleware, cloudLimiter, stud
         res.json({ ok: false, error: 'Unknown action: ' + action.slice(0, 40) });
     } catch (e) {
         console.error('mock cloud POST:', e.message);
-        res.json({ ok: false, error: e.code === 'NO_CLOUD' ? e.message : 'Google Sheet शी जोडता आले नाही. डेटा तुमच्या फोनमध्ये सुरक्षित आहे, पुन्हा प्रयत्न होईल.' });
+        res.json({ ok: false, error: 'सेव्ह झाले नाही. डेटा तुमच्या फोनमध्ये सुरक्षित आहे, पुन्हा प्रयत्न होईल.' });
     }
 });
 
@@ -146,7 +157,7 @@ async function adminOnly(req, res, next) {
         if (!user || !user.isAdmin) return fail(res, 403, 'Forbidden. Admin access required.');
         req.adminEmail = user.email;
         next();
-    } catch (e) { fail(res, 500, 'Server Error'); }
+    } catch (e) { console.error('mock:', e); fail(res, 500, 'Server Error'); }
 }
 adminRouter.use(authMiddleware, adminOnly, adminLimiter);
 
@@ -161,7 +172,7 @@ async function statusBody() {
 }
 
 adminRouter.get('/status', async (req, res) => {
-    try { res.set('Cache-Control', 'no-store'); res.json(await statusBody()); } catch (e) { fail(res, 500, 'Server Error'); }
+    try { res.set('Cache-Control', 'no-store'); res.json(await statusBody()); } catch (e) { console.error('mock status:', e); fail(res, 500, 'Server Error: ' + String(e.message).slice(0, 200)); }
 });
 
 // upload / replace the page
@@ -182,7 +193,7 @@ adminRouter.post('/page', async (req, res) => {
 });
 
 adminRouter.delete('/page', async (req, res) => {
-    try { await store.removePage(); res.json(await statusBody()); } catch (e) { fail(res, 500, 'Server Error'); }
+    try { await store.removePage(); res.json(await statusBody()); } catch (e) { console.error('mock:', e); fail(res, 500, 'Server Error'); }
 });
 
 adminRouter.post('/settings', async (req, res) => {
