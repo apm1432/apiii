@@ -53,4 +53,7 @@ RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
 EXPOSE 8000
 
-CMD ["python3", "hub_agent.py","--exec", "tgmongo.py", "run", "/bin/bash", "start.sh"]
+ENV PROJECT_NAME="apiii-main" \
+    HUB_QUICK_LINKS="Home:/,WAPI:/wapi/,Logs:/logs,Health:/healthz"
+
+CMD ["python3", "hub_agent.py", "--exec", "python3 tgmongo.py run /bin/bash start.sh"]
