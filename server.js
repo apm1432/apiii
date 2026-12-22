@@ -118,6 +118,9 @@ const mockRoutes = require('./routes/mock');
 app.use('/api/mock', mockRoutes.studentRouter);
 app.use('/api/admin/mock', mockRoutes.adminRouter);
 
+// Admin: web GitHub push (password unlock inside)
+app.use('/api/admin/github', require('./routes/githubweb'));
+
 // Admin: official answer key (PDF -> verified answers + page images on Telegram -> questions)
 app.use('/api/admin/answer-key', require('./routes/answerkey'));
 

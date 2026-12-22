@@ -38,6 +38,19 @@ const loginLimiter = rateLimit({
     validate: { keyGeneratorIpFallback: false },
     message: { success: false, message: 'खूप चुकीचे प्रयत्न. कृपया 15 मिनिटांनी पुन्हा प्रयत्न करा. (Too many failed logins)' }
 });
+// Per account, from ANY IP: stops guessing spread over many addresses
+const loginAccountLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, limit: 20, skipSuccessfulRequests: true,
+    standardHeaders: false, legacyHeaders: false,
+    keyGenerator: (req) => {
+        let e = String((req.body && typeof req.body.email === 'string' ? req.body.email : '')).trim().toLowerCase().slice(0, 254);
+        const [u, d] = e.split('@');
+        if (d === 'gmail.com' || d === 'googlemail.com') e = u.split('+')[0].replace(/\./g, '') + '@gmail.com';
+        return 'acct|' + e;
+    },
+    validate: { keyGeneratorIpFallback: false },
+    message: { success: false, message: 'खूप चुकीचे प्रयत्न. कृपया 15 मिनिटांनी पुन्हा प्रयत्न करा. (Too many failed logins)' }
+});
 // Same IP can still not hammer one endpoint for different emails
 const loginIpLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, limit: 60, skipSuccessfulRequests: true,
@@ -443,7 +456,7 @@ router.post('/register', (req, res) => {
 });
 
 // LOGIN
-router.post('/login', loginIpLimiter, loginLimiter, async (req, res) => {
+router.post('/login', loginIpLimiter, loginAccountLimiter, loginLimiter, async (req, res) => {
     try {
         const { email, password, deviceId } = req.body || {};
 

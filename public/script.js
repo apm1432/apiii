@@ -817,7 +817,7 @@ function logout() {
 // ====== PROFILE TOGGLE & UPDATE ======
 window.syncAdminDownloadButtons = function() {
     const isAdmin = !!(currentUser && currentUser.isAdmin);
-    ['btn-download-paper', 'btn-download-paper-dash'].forEach(id => {
+    ['btn-download-paper', 'btn-download-paper-dash', 'btn-github'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.classList.toggle('hidden', !isAdmin);
     });
